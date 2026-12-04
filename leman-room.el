@@ -3143,7 +3143,8 @@ before the earliest-seen message)."
                               (append (leman-room-state room) (append state nil))))
     (leman-with-progress-reporter (:reporter ("Leman: Processing earlier events..." 0 progress-max-value))
       (setf chunk (leman-room--process-retro-chunk chunk session)
-            (leman-room-timeline room) (append (leman-room-timeline room) chunk))
+            ;; The slot is latest-first, like the response's chunk.
+            (leman-room-timeline room) (append (leman-room-timeline room) (reverse chunk)))
       (when buffer
         ;; Insert events into the room's buffer.
         (leman-room--insert-retro-events room buffer chunk set-prev-batch end)))
@@ -3842,7 +3843,16 @@ function to `leman-room-event-fns', which see."
                ;; The previous own message's seen marker moves to this
                ;; one: re-render its header.
                (leman-room--refresh-seen-marker leman-room))
-             (leman-room--insert-event event)))))
+             (if-let ((edit-node (leman-room--edit-node event)))
+                 ;; An edit of the event came first (e.g. the event is in
+                 ;; an earlier batch of messages than its edit), and was
+                 ;; inserted alone: insert the event, and replace it with
+                 ;; the edit, in its place.
+                 (let ((edit (ewoc-data edit-node)))
+                   (leman-room--delete-event-node edit-node)
+                   (leman-room--insert-event event)
+                   (leman-room--replace-event edit))
+               (leman-room--insert-event event))))))
 
 (leman-room-defevent "m.room.tombstone"
   (pcase-let* (((cl-struct leman-event content) event)
@@ -4293,7 +4303,8 @@ Return absorbing node if coalesced."
 (defun leman-room--node-ts (data)
   "Return the timestamp of ewoc node datum DATA in milliseconds."
   (pcase data
-    ((pred leman-event-p) (leman-event-origin-server-ts data))
+    ((pred leman-event-p) (or (map-elt (leman-event-local data) 'original-ts)
+                              (leman-event-origin-server-ts data)))
     ((pred leman-room-membership-events-p)
      ;; Not sure whether to use earliest or latest ts; let's try this for now.
      (leman-room-membership-events-earliest-ts data))))
@@ -4400,12 +4411,39 @@ If replaced event is not found, return nil, otherwise non-nil."
         (when-let ((old-local (leman-event-local old-event)))
           (setf (leman-event-local new-event)
                 (append (leman-event-local new-event) old-local)))
+        ;; The edit is in the original's place: events inserted later
+        ;; are sorted by the original's timestamp (see
+        ;; `leman-room--node-ts').
+        (setf (map-elt (leman-event-local new-event) 'original-ts)
+              (leman-room--node-ts old-event))
         (when-let ((old-receipts (leman-event-receipts old-event)))
           (setf (leman-event-receipts new-event) old-receipts))
         (ewoc-delete ewoc old-event-node)
         (if node-before
             (ewoc-enter-after ewoc node-before new-event)
           (ewoc-enter-first ewoc new-event))))))
+
+(defun leman-room--edit-node (event)
+  "Return the node of an edit of EVENT in current buffer, if any."
+  (let ((id (leman-event-id event)))
+    (leman-room--ewoc-last-matching leman-ewoc
+      (lambda (data)
+        (and (leman-event-p data)
+             (not (equal id (leman-event-id data)))
+             (equal id (leman-room--original-event-id data)))))))
+
+(defun leman-room--delete-event-node (node)
+  "Delete event NODE from current buffer.
+Also delete its sender header, if no message is left under it."
+  (let* ((ewoc leman-ewoc)
+         (prev (ewoc-prev ewoc node))
+         (next (ewoc-next ewoc node))
+         (inhibit-read-only t))
+    (ewoc-delete ewoc node)
+    (when (and prev (leman-room-sender-header-p (ewoc-data prev))
+               (not (and next (leman-event-p (ewoc-data next))
+                         (equal "m.room.message" (leman-event-type (ewoc-data next))))))
+      (ewoc-delete ewoc prev))))
 
 (cl-defun leman-room--ewoc-node-before (ewoc data <-fn
                                              &key (from 'last) (pred #'identity))

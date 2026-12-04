@@ -1903,6 +1903,49 @@ were rooted at the edit, and its thread chip was missing."
         (leman-room-view-thread (point-min)))
       (should (equal '("$original") viewed)))))
 
+(ert-deftest leman-room-message-after-its-edit ()
+  "A message received after its edit is shown once, edited.
+When a message and its edit are in different batches (e.g. the
+message is in a batch of earlier messages), the edit, received
+first, has nothing to replace and is inserted; the message was
+then inserted too (servers need not bundle the edit in its
+metadata), showing it twice, once edited."
+  (let* ((room (make-leman-room :id "!room:example.com"))
+         (leman-room room)
+         (leman-session (make-leman-session :user (make-leman-user :id "@me:x.org")))
+         (leman-room-coalesce-events nil)
+         (sender (make-leman-user :id "@other:x.org"))
+         (original (make-leman-event :id "$original" :type "m.room.message"
+                                     :origin-server-ts 1000 :sender sender
+                                     :content '((msgtype . "m.text") (body . "old"))))
+         (edit (make-leman-event :id "$edit" :type "m.room.message"
+                                 :origin-server-ts 5000 :sender sender
+                                 :content '((msgtype . "m.text") (body . "* new")
+                                            (m.new_content . ((msgtype . "m.text")
+                                                              (body . "new")))
+                                            (m.relates_to . ((rel_type . "m.replace")
+                                                             (event_id . "$original"))))))
+         (other (make-leman-event :id "$other" :type "m.room.message"
+                                  :origin-server-ts 3000
+                                  :sender (make-leman-user :id "@third:x.org")
+                                  :content '((msgtype . "m.text") (body . "between"))))
+         (printer (lambda (data)
+                    (cond ((leman-room-sender-header-p data) (insert "HEADER\n"))
+                          ((leman-event-p data) (insert (leman-event-id data) "\n"))
+                          (t "")))))
+    (setf (map-elt (leman-event-local original) 'reactions) '(reaction))
+    (with-temp-buffer
+      (setf leman-ewoc (ewoc-create printer nil nil 'nosep))
+      ;; Latest batch: the edit, alone.
+      (leman-room--process-events (list edit))
+      ;; Earlier batch: the original, and a message sent before the edit.
+      (leman-room--process-events (list original other))
+      ;; The edit shows once, in the original's place, and its sender's
+      ;; header under it is gone.
+      (should (equal (buffer-string) "HEADER\n$edit\nHEADER\n$other\n"))
+      ;; The original's reactions are carried over.
+      (should (equal '(reaction) (map-elt (leman-event-local edit) 'reactions))))))
+
 (ert-deftest leman-room--format-thread-chip ()
   "Test that thread roots show a summary chip linking to the view."
   (let* ((room (make-leman-room :id "!room:example.com"))

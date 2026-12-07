@@ -1946,6 +1946,42 @@ metadata), showing it twice, once edited."
       ;; The original's reactions are carried over.
       (should (equal '(reaction) (map-elt (leman-event-local edit) 'reactions))))))
 
+(ert-deftest leman-room-find-edited-event ()
+  "A link to an edited message goes to its edit, which shows it."
+  (let* ((sender (make-leman-user :id "@other:x.org"))
+         (original (make-leman-event :id "$original" :type "m.room.message"
+                                     :origin-server-ts 1000 :sender sender
+                                     :content '((msgtype . "m.text") (body . "old"))))
+         (edit (make-leman-event :id "$edit" :type "m.room.message"
+                                 :origin-server-ts 5000 :sender sender
+                                 :content '((msgtype . "m.text") (body . "* new")
+                                            (m.new_content . ((msgtype . "m.text")
+                                                              (body . "new")))
+                                            (m.relates_to . ((rel_type . "m.replace")
+                                                             (event_id . "$original"))))))
+         (other (make-leman-event :id "$other" :type "m.room.message"
+                                  :origin-server-ts 9000 :sender sender
+                                  :content '((msgtype . "m.text") (body . "later"))))
+         (room (make-leman-room :id "!room:example.com"
+                                :timeline (list other edit original)))
+         (leman-room room)
+         (leman-session (make-leman-session :user (make-leman-user :id "@me:x.org")))
+         (leman-room-coalesce-events nil)
+         (printer (lambda (data)
+                    (cond ((leman-room-sender-header-p data) (insert "HEADER\n"))
+                          ((leman-event-p data) (insert (leman-event-id data) "\n"))
+                          (t "")))))
+    (with-temp-buffer
+      (setf leman-ewoc (ewoc-create printer nil nil 'nosep))
+      (leman-room--process-events (list original edit other))
+      (goto-char (point-max))
+      (leman-room-find-event "$original")
+      (should (looking-at "\\$edit\n"))
+      ;; A link to the edit itself goes there too.
+      (goto-char (point-max))
+      (leman-room-find-event "$edit")
+      (should (looking-at "\\$edit\n")))))
+
 (ert-deftest leman-room--format-thread-chip ()
   "Test that thread roots show a summary chip linking to the view."
   (let* ((room (make-leman-room :id "!room:example.com"))

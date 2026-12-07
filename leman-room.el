@@ -1862,13 +1862,17 @@ in Léman, or visit the link URL in your web browser."))
   "Go to EVENT-ID in current buffer."
   (interactive)
   (cl-labels ((goto-event (event-id)
-                (push-mark)
-                (goto-char
-                 (ewoc-location
-                  (leman-room--ewoc-last-matching leman-ewoc
-                    (lambda (data)
-                      (and (leman-event-p data)
-                           (equal event-id (leman-event-id data)))))))))
+                ;; An edited message is shown by its edit, so match the
+                ;; edited message's ID too.
+                (if-let ((node (leman-room--ewoc-last-matching leman-ewoc
+                                 (lambda (data)
+                                   (and (leman-event-p data)
+                                        (or (equal event-id (leman-event-id data))
+                                            (equal event-id
+                                                   (leman-room--original-event-id data))))))))
+                    (progn (push-mark)
+                           (goto-char (ewoc-location node)))
+                  (user-error "Event %s is not shown in this room" event-id))))
     (if (or (cl-find event-id (leman-room-timeline leman-room)
                      :key #'leman-event-id :test #'equal)
             (cl-find event-id (leman-room-state leman-room)

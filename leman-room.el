@@ -354,6 +354,7 @@ Does not include filenames, emotes, etc.")
 ;; Defined later in this file.
 (defvar leman-room-images)
 (defvar leman-thread-root-id)
+(defvar leman-thread--goto-event-id)
 
 ;; In-flight HTML image fetches: see `leman-room--fetch-html-image'.
 (defvar leman-room--fetching-html-images nil
@@ -1873,12 +1874,15 @@ in Léman, or visit the link URL in your web browser."))
                     (progn (push-mark)
                            (goto-char (ewoc-location node)))
                   (user-error "Event %s is not shown in this room" event-id))))
-    (if (or (cl-find event-id (leman-room-timeline leman-room)
-                     :key #'leman-event-id :test #'equal)
-            (cl-find event-id (leman-room-state leman-room)
-                     :key #'leman-event-id :test #'equal))
-        ;; Found event in timeline: it should be in the EWOC, so go to it.
-        (goto-event event-id)
+    (if-let ((event (or (cl-find event-id (leman-room-timeline leman-room)
+                                 :key #'leman-event-id :test #'equal)
+                        (cl-find event-id (leman-room-state leman-room)
+                                 :key #'leman-event-id :test #'equal))))
+        (if-let ((root-id (leman--event-thread-root-id event leman-session)))
+            ;; A thread reply: not shown in the room, but in its thread.
+            (leman-room--view-thread root-id :goto-event-id event-id)
+          ;; Found event in timeline: it should be in the EWOC, so go to it.
+          (goto-event event-id))
       ;; Event not found in timeline: try to retro-load it.
       (message "Event %s not seen in current room.  Looking in history..." event-id)
       (let ((room leman-room))
@@ -1887,7 +1891,7 @@ in Léman, or visit the link URL in your web browser."))
           ;; a useful error here.
           :then (lambda ()
                   (with-current-buffer (alist-get 'buffer (leman-room-local room))
-                    (goto-event event-id))))))))
+                    (leman-room-find-event event-id))))))))
 
 (defun leman-room-set-composition-format (&optional localp)
   "Set message composition format.
@@ -5553,12 +5557,13 @@ thread view to create it."
                                  (leman-room--original-event-id event)))))
 
 (cl-defun leman-room--view-thread (root-id &key (room leman-room) (session leman-session)
-                                            display-action)
+                                            display-action goto-event-id)
   "Open a buffer showing the thread rooted at ROOT-ID in ROOM on SESSION.
 The buffer is displayed with `pop-to-buffer' and DISPLAY-ACTION.
 The thread's known events are shown, and it is marked read; the
 full thread is fetched from the server and the buffer re-rendered
-when it arrives."
+when it arrives.  With GOTO-EVENT-ID, point is moved to that
+event of the thread, and kept there until the thread is fetched."
   (let* ((root-event (or (gethash root-id (leman-session-events session))
                          (make-leman-event :id root-id)))
          (buffer (get-buffer-create
@@ -5574,7 +5579,8 @@ when it arrives."
         (leman-thread-mode))
       (setf leman-thread-root-id root-id
             leman-room room
-            leman-session session)
+            leman-session session
+            leman-thread--goto-event-id goto-event-id)
       (leman-room--render-thread buffer root-event))
     (pop-to-buffer buffer display-action)
     (leman-threads-mark-read room session root-id)
@@ -5594,6 +5600,8 @@ when it arrives."
     (leman-room--fetch-thread room session root-id
       (lambda ()
         (when (leman-room--rerender-thread buffer root-id root-event)
+          ;; The thread is complete: later renders keep point free.
+          (setf (buffer-local-value 'leman-thread--goto-event-id buffer) nil)
           (when (get-buffer-window buffer 'visible)
             (leman-threads-mark-read room session root-id)))))))
 
@@ -5700,7 +5708,24 @@ pagination token, for the following pages."
                                                  " Refresh  "
                                                  (propertize "q" 'face 'help-key-binding)
                                                  " Quit"))
-                          'face 'leman-room-timestamp)))))
+                          'face 'leman-room-timestamp))
+      (when-let ((position (and leman-thread--goto-event-id
+                                (leman-room--thread-event-position
+                                 leman-thread--goto-event-id))))
+        (goto-char position)
+        (dolist (window (get-buffer-window-list buffer nil t))
+          (set-window-point window position))))))
+
+(defun leman-room--thread-event-position (event-id)
+  "Return the start of EVENT-ID's text in the current thread buffer, or nil."
+  (cl-loop for position = (point-min)
+           then (next-single-property-change position 'leman-thread-event)
+           while position
+           for event = (get-text-property position 'leman-thread-event)
+           when (and event
+                     (or (equal event-id (leman-event-id event))
+                         (equal event-id (leman-room--original-event-id event))))
+           return position))
 
 (defun leman-room--insert-thread-event (event)
   "Insert EVENT into the current thread buffer.
@@ -5753,6 +5778,10 @@ Its text has EVENT as property `leman-thread-event' (see
 
 (defvar-local leman-thread-root-id nil
   "Event ID of the thread root shown in the current thread buffer.")
+
+(defvar-local leman-thread--goto-event-id nil
+  "Event ID to move point to when the current thread buffer is rendered.
+Set while the thread is fetched; see `leman-room--view-thread'.")
 
 (define-derived-mode leman-thread-mode special-mode "Leman-Thread"
   "Major mode for buffers showing a Leman thread.")

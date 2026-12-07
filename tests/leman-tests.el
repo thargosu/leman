@@ -1982,6 +1982,47 @@ metadata), showing it twice, once edited."
       (leman-room-find-event "$edit")
       (should (looking-at "\\$edit\n")))))
 
+(ert-deftest leman-room-find-thread-reply ()
+  "A link to a thread reply opens its thread, at the reply."
+  (let* ((me (make-leman-user :id "@me:x.org"))
+         (sender (make-leman-user :id "@other:x.org"))
+         (root (make-leman-event :id "$root" :type "m.room.message"
+                                 :origin-server-ts 1000 :sender sender
+                                 :content '((msgtype . "m.text") (body . "root"))))
+         (reply (make-leman-event :id "$reply" :type "m.room.message"
+                                  :origin-server-ts 2000 :sender sender
+                                  :content '((msgtype . "m.text") (body . "the reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (later (make-leman-event :id "$later" :type "m.room.message"
+                                  :origin-server-ts 3000 :sender sender
+                                  :content '((msgtype . "m.text") (body . "later reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (room (make-leman-room :id "!room:example.com" :display-name "find-thread-reply"
+                                :timeline (list later reply root)))
+         (session (make-leman-session :user me :events (make-hash-table :test #'equal)))
+         (leman-room room)
+         (leman-session session)
+         (fetched nil))
+    (puthash "$root" root (leman-session-events session))
+    (unwind-protect
+        (cl-letf (((symbol-function 'pop-to-buffer) #'ignore)
+                  ((symbol-function 'leman-threads-mark-read) #'ignore)
+                  ((symbol-function 'leman-api)
+                   (lambda (_session _endpoint &rest args)
+                     (setf fetched (plist-get args :then)))))
+          (with-temp-buffer
+            (leman-room-find-event "$reply"))
+          (with-current-buffer "*Leman Thread: find-thread-reply*"
+            (should (looking-at "\n?.*\n?the reply"))
+            ;; Point stays on the reply when the fetched thread is rendered.
+            (funcall fetched '((chunk . [])))
+            (should (looking-at "\n?.*\n?the reply"))
+            (should-not leman-thread--goto-event-id)))
+      (when-let ((buffer (get-buffer "*Leman Thread: find-thread-reply*")))
+        (kill-buffer buffer)))))
+
 (ert-deftest leman-room--format-thread-chip ()
   "Test that thread roots show a summary chip linking to the view."
   (let* ((room (make-leman-room :id "!room:example.com"))

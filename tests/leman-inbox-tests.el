@@ -168,8 +168,8 @@ All rooms are shown, not only unread ones."
 (ert-deftest leman-inbox-orders-rooms ()
   (leman-inbox-tests--with-inbox
     (should (equal (leman-inbox-tests--room-ids)
-                   '("!invite:example.org"  ; Invites group.
-                     "!fav:example.org"     ; Pinned group.
+                   '("!invite:example.org"  ; Invites section.
+                     "!fav:example.org"     ; Favourite, first.
                      "!mention:example.org" ; Unread, most recent first.
                      "!pinged:example.org"
                      "!group:example.org"
@@ -184,9 +184,32 @@ All rooms are shown, not only unread ones."
   (leman-inbox-tests--with-inbox
     (goto-char (point-min))
     (should (looking-at " Invites\n"))
-    (should (string-match-p " Pinned" (buffer-string)))
+    (should (string-match-p " Rooms\n" (buffer-string)))
     ;; The invite's preview names its sender.
     (should (string-match-p "Alice invited you" (buffer-string)))))
+
+(ert-deftest leman-inbox-private-messages-section ()
+  "Direct chats are listed apart from rooms, above them."
+  (leman-inbox-tests--with-inbox
+    (setf (leman-session-account-data (cdar leman-sessions))
+          (list (list (cons 'type "m.direct")
+                      (cons 'content (list (cons '@alice:example.org
+                                                 (vector "!dm:example.org")))))))
+    (leman-inbox--render t)
+    (should (equal (leman-inbox-tests--room-ids)
+                   '("!invite:example.org"
+                     "!dm:example.org"      ; Private messages section.
+                     "!fav:example.org"     ; Rooms section.
+                     "!mention:example.org"
+                     "!pinged:example.org"
+                     "!group:example.org"
+                     "!enc:example.org"
+                     "!edited:example.org"
+                     "!space:example.org")))
+    (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+      (should (string-match-p
+               "\\` Invites\n\\(?:.*\n\\)*\n Private messages\n.*Alice Chen\\(?:.*\n\\)*\n Rooms\n"
+               text)))))
 
 (ert-deftest leman-inbox-previews ()
   (leman-inbox-tests--with-inbox
@@ -1015,7 +1038,7 @@ don't forward receipts to bridges."
       (leman-inbox :display-buffer-action nil)
       (with-current-buffer leman-inbox-buffer-name
         (let ((text (buffer-substring-no-properties (point-min) (point-max))))
-          (should (string-match-p " Chats\n" text))
+          (should (string-match-p " Rooms\n" text))
           (should (string-match-p " Threads\n" text))
           ;; The room's preview is its latest main message.
           (should (string-match-p "Bob: unrelated news" text))
@@ -1023,7 +1046,10 @@ don't forward receipts to bridges."
           (should (string-match-p "securite › Carol: Malicious attachments" text))
           (should (string-match-p "Bob: on it" text))
           (should (string-match-p "· 1 thread" (format "%s" header-line-format))))
-        ;; SPC opens the room, then the thread.
+        ;; Threads are listed above rooms.
+        (should (string-match-p " Threads\n\\(?:.*\n\\)*\n Rooms\n"
+                                (buffer-string)))
+        ;; SPC opens the thread, then the room.
         (let (opened)
           (cl-letf (((symbol-function 'leman-view-room)
                      (lambda (room _session) (push (leman-room-id room) opened)))
@@ -1034,9 +1060,9 @@ don't forward receipts to bridges."
             (leman-inbox-next-unread)
             (leman-inbox-tests--at-row 1
               (leman-inbox-next-unread))
-            (should (equal '("$root" "!sec:example.org") opened))))
+            (should (equal '("!sec:example.org" "$root") opened))))
         ;; "m" on the thread row marks the thread read, not the room.
-        (leman-inbox-tests--at-row 1
+        (leman-inbox-tests--at-row 0
           (leman-inbox-mark-read))
         (should-not (leman-threads-unread room session))
         ;; The read thread's row stays until the inbox is refreshed.
@@ -1056,12 +1082,12 @@ don't forward receipts to bridges."
         (cl-letf (((symbol-function 'leman-room--view-thread)
                    (lambda (root-id &rest _)
                      (leman-threads-mark-read room session root-id))))
-          (leman-inbox-tests--at-row 1
+          (leman-inbox-tests--at-row 0
             (leman-inbox-open)))
         (should-not (leman-threads-unread room session))
         (leman-inbox--render)
         (should (string-match-p " Threads\n" (buffer-string)))
-        (leman-inbox-tests--at-row 1
+        (leman-inbox-tests--at-row 0
           (should (leman-inbox--item-thread (leman-inbox--item-at-point)))
           (should-not (string-match-p
                        "[0-9]+ *$"

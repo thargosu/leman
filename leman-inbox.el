@@ -22,15 +22,16 @@
 ;; tabular form; this one shows only what matters for triaging
 ;; conversations:
 ;;
-;; * A flat list of conversations in two-line rows: the room's avatar
-;;   and name beside a timestamp on the first line, and a preview of
-;;   the latest message beside an unread badge on the second.
+;; * A list of conversations in two-line rows: the room's avatar and
+;;   name beside a timestamp on the first line, and a preview of the
+;;   latest message beside an unread badge on the second.
 ;;
 ;; * Only rooms with unread messages, and invitations, are listed by
 ;;   default (see `leman-inbox-unread-only'; press "a" to show all
-;;   rooms).  Invitations are listed first; then favourite rooms; then
-;;   everything else.  Within each group, unread rooms float to the
-;;   top, most recently active first.  That makes
+;;   rooms).  They are listed in sections: invitations first; then
+;;   private messages (direct chats); then threads (see below); then
+;;   other rooms.  Within each section, favourite rooms come first,
+;;   then unread rooms, most recently active first.  That makes
 ;;   `leman-inbox-next-unread' (bound to SPC) the main flow: press it
 ;;   repeatedly to open each unread room in turn.  Rooms are opened in
 ;;   another window, beside the inbox (see
@@ -45,13 +46,14 @@
 ;;   meanwhile stay listed until the inbox is refreshed with "g".
 ;;
 ;; * Threads with unread replies are listed in their own section,
-;;   below the rooms, one row per thread: the room's name and the
-;;   thread's root beside the latest reply's time on the first line,
-;;   and a preview of the latest reply beside an unread badge on the
-;;   second.  A room's own badge counts only its messages outside
-;;   threads, so a room whose only new messages are thread replies is
-;;   not listed as unread.  Opening a thread row shows the thread
-;;   beside the inbox and marks it read.  See `leman-threads'.
+;;   between private messages and rooms, one row per thread: the
+;;   room's name and the thread's root beside the latest reply's time
+;;   on the first line, and a preview of the latest reply beside an
+;;   unread badge on the second.  A room's own badge counts only its
+;;   messages outside threads, so a room whose only new messages are
+;;   thread replies is not listed as unread.  Opening a thread row
+;;   shows the thread beside the inbox and marks it read.  See
+;;   `leman-threads'.
 ;;
 ;; * Left rooms are hidden by default, and low-priority rooms are not
 ;;   treated specially.
@@ -987,18 +989,22 @@ currently displayed."
 
 (defun leman-inbox--sort (items)
   "Sort ITEMS, a list of [room session] vectors, for display.
-Unread rooms come first, then others; within each group, rooms
-are sorted by their latest activity, most recent first.  Ties are
-broken by room ID so that the order is deterministic.  See
-`leman-inbox--keep-order' for rows already listed."
+Favourite rooms come first; then unread rooms, then others; within
+each group, rooms are sorted by their latest activity, most recent
+first.  Ties are broken by room ID so that the order is
+deterministic.  See `leman-inbox--keep-order' for rows already
+listed."
   (cl-labels ((newer-p (a b)
                 (pcase-let* ((`[,room-a ,session-a] a)
                              (`[,room-b ,session-b] b)
+                             (favourite-a (leman--room-favourite-p room-a))
+                             (favourite-b (leman--room-favourite-p room-b))
                              (unread-a (leman-inbox--unread-p room-a session-a))
                              (unread-b (leman-inbox--unread-p room-b session-b))
                              (ts-a (or (leman-threads-latest-main-ts room-a session-a) 0))
                              (ts-b (or (leman-threads-latest-main-ts room-b session-b) 0)))
-                  (cond ((not (equal unread-a unread-b)) unread-a)
+                  (cond ((not (eq (not favourite-a) (not favourite-b))) favourite-a)
+                        ((not (equal unread-a unread-b)) unread-a)
                         ((/= ts-a ts-b) (> ts-a ts-b))
                         (t (string< (leman-room-id room-a)
                                     (leman-room-id room-b)))))))
@@ -1026,22 +1032,23 @@ by PREDICATE; then rows listed, in their order."
         (string-match-p leman-inbox-filter-regexp alias))))
 
 (defun leman-inbox--groups ()
-  "Return (INVITED FAVOURITES OTHER THREADS) for display.
-The first three are lists of [room session] vectors, sorted by
-`leman-inbox--sort'; rooms are omitted per
-`leman-inbox--included-p'.  THREADS is a list of [room session
-thread] vectors for unread threads, most recent first, and threads
-read since the inbox was refreshed (see `leman-inbox--order')."
-  (let ((invited nil) (favourites nil) (other nil) (threads nil))
+  "Return (INVITED DIRECT THREADS ROOMS) for display.
+INVITED, DIRECT (direct chats), and ROOMS (other rooms) are lists
+of [room session] vectors, sorted by `leman-inbox--sort'; rooms
+are omitted per `leman-inbox--included-p'.  THREADS is a list of
+[room session thread] vectors for unread threads, most recent
+first, and threads read since the inbox was refreshed (see
+`leman-inbox--order')."
+  (let ((invited nil) (direct nil) (rooms nil) (threads nil))
     (cl-loop for (_id . session) in leman-sessions
              do (cl-loop for room in (leman-session-rooms session)
                          for item = (vector room session)
                          when (leman-inbox--included-p item)
-                         do (pcase (leman-room-status room)
-                              ('invite (push item invited))
-                              (_ (if (leman--room-favourite-p room)
-                                     (push item favourites)
-                                   (push item other))))
+                         do (cond ((equal 'invite (leman-room-status room))
+                                   (push item invited))
+                                  ((leman--room-direct-p room session)
+                                   (push item direct))
+                                  (t (push item rooms)))
                          when (leman-inbox--name-matches-p room)
                          do (dolist (thread (leman-threads-unread room session))
                               (push (vector room session thread) threads))))
@@ -1057,13 +1064,13 @@ read since the inbox was refreshed (see `leman-inbox--order')."
                      (push item threads))))
                leman-inbox--order))
     (list (leman-inbox--sort invited)
-          (leman-inbox--sort favourites)
-          (leman-inbox--sort other)
+          (leman-inbox--sort direct)
           (cl-sort threads
                    (leman-inbox--keep-order
                     (lambda (a b)
                       (> (or (leman-thread-latest-ts (aref a 2)) 0)
-                         (or (leman-thread-latest-ts (aref b 2)) 0))))))))
+                         (or (leman-thread-latest-ts (aref b 2)) 0)))))
+          (leman-inbox--sort rooms))))
 
 ;;;; Rendering
 
@@ -1107,8 +1114,8 @@ in the buffer and in each window showing it, stays on its row."
                                            (goto-char point)
                                            (count-lines (min (point) (window-start window))
                                                         (line-beginning-position))))))
-                 (`(,invited ,favourites ,other ,threads) (leman-inbox--groups))
-                 (entries (append invited favourites other))
+                 (`(,invited ,direct ,threads ,rooms) (leman-inbox--groups))
+                 (entries (append invited direct rooms))
                  (unread-count (cl-count-if
                                 (lambda (item)
                                   (leman-inbox--unread-p (elt item 0)
@@ -1123,25 +1130,19 @@ in the buffer and in each window showing it, stays on its row."
       (delete-all-overlays)
       (erase-buffer)
       (save-excursion
-        (when invited
-          (leman-inbox--insert-group "Invites" invited window))
-        (when favourites
-          (leman-inbox--insert-group "Pinned" favourites window))
-        (cond (other
-               (if (or invited favourites threads)
-                   (leman-inbox--insert-group "Chats" other window)
-                 (dolist (item other)
-                   (leman-inbox--insert-row item window))))
-              ((and (null invited) (null favourites))
-               (insert (propertize (if (and leman-inbox-unread-only
-                                            (not leman-inbox-filter-regexp))
-                                       " No unread chats\n"
-                                     " No chats\n")
-                                   'face 'leman-inbox-header))
-               (when threads
-                 (insert "\n"))))
-        (when threads
-          (leman-inbox--insert-group "Threads" threads window)))
+        (if (or invited direct threads rooms)
+            (pcase-dolist (`(,label . ,items)
+                           `(("Invites" . ,invited)
+                             ("Private messages" . ,direct)
+                             ("Threads" . ,threads)
+                             ("Rooms" . ,rooms)))
+              (when items
+                (leman-inbox--insert-group label items window)))
+          (insert (propertize (if (and leman-inbox-unread-only
+                                       (not leman-inbox-filter-regexp))
+                                  " No unread chats\n"
+                                " No chats\n")
+                              'face 'leman-inbox-header))))
       (setf header-line-format
             (concat (propertize (concat
                                  (if (and leman-inbox-unread-only

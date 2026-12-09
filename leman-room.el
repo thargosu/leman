@@ -216,6 +216,7 @@ keymap directly the issue may be visible.")
     (define-key map (kbd "C-k") #'leman-room-delete-message)
     (define-key map (kbd "s r") #'leman-room-send-reaction)
     (define-key map (kbd "s t") #'leman-room-view-thread)
+    (define-key map (kbd "s q") #'leman-room-quote-message)
     (define-key map (kbd "s e") #'leman-room-send-emote)
     (define-key map (kbd "s f") #'leman-room-send-file)
     (define-key map (kbd "s i") #'leman-room-send-image)
@@ -2674,6 +2675,32 @@ Interactively, to event at point."
         ;; NOTE: `leman-room-send-message' looks up the original event, so we pass `event'
         ;; as :replying-to-event.
         (leman-room-send-message room session :body body :replying-to-event event)))))
+
+(defun leman-room--quote-text (event)
+  "Return the text of message EVENT quoted, to begin a new message.
+The quote's syntax is that of the composition format (see
+`leman-room-send-message-filter').  A reply's fallback quote of
+the message it replies to is left out."
+  (let* ((content (leman-event-content event))
+         (body (string-trim (or (map-nested-elt content '(m.new_content body))
+                                (alist-get 'body content)
+                                "")))
+         (body (if (and (map-nested-elt content '(m.relates_to m.in_reply_to))
+                        (string-match (rx bos (1+ "> " (0+ nonl) "\n") "\n") body))
+                   (substring body (match-end 0))
+                 body)))
+    (if (eq leman-room-send-message-filter #'leman-room-send-org-filter)
+        (format "#+begin_quote\n%s\n#+end_quote\n\n" body)
+      (concat (replace-regexp-in-string "^" "> " body) "\n\n"))))
+
+(defun leman-room-quote-message (event)
+  "Write a new message quoting EVENT, in a compose buffer.
+Interactively, quote the message at point.  As other clients'
+\"Quote\" action, this is not a reply: the new message only
+begins with EVENT's text, quoted."
+  (interactive (list (leman-room--event-at (point))))
+  (leman-room-compose-message leman-room leman-session
+                              :body (leman-room--quote-text event)))
 
 (when (assoc "emoji" input-method-alist)
   (defun leman-room-use-emoji-input-method ()
@@ -8580,6 +8607,7 @@ For use in `completion-at-point-functions'."
               ("<insert>" "Edit message" leman-room-dispatch-edit-message)
               ("C-k" "Delete message" leman-room-delete-message)
               ("s r" "Send reaction" leman-room-send-reaction)
+              ("s q" "Quote message" leman-room-quote-message)
               ("s e" "Send emote" leman-room-send-emote)
               ("s f" "Send file" leman-room-send-file)
               ("s i" "Send image" leman-room-send-image)

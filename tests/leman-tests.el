@@ -1525,6 +1525,23 @@ in Leman was another thread than on kChat."
         (leman-room-send-message room session :body "hi")
         (should-not (alist-get 'm.relates_to (pop sent)))))))
 
+(ert-deftest leman-room--quote-text ()
+  "Messages are quoted in the composition format's syntax."
+  (let ((message (make-leman-event :content '((body . "hello\nworld"))))
+        (edit (make-leman-event :content '((body . "* old")
+                                           (m.new_content . ((body . "new"))))))
+        (reply (make-leman-event
+                :content '((body . "> <vv> first\n> second\n\nmy answer")
+                           (m.relates_to . ((m.in_reply_to . ((event_id . "$x")))))))))
+    (let ((leman-room-send-message-filter nil))
+      (should (equal "> hello\n> world\n\n" (leman-room--quote-text message)))
+      (should (equal "> new\n\n" (leman-room--quote-text edit)))
+      ;; Without the fallback quote of the replied-to message.
+      (should (equal "> my answer\n\n" (leman-room--quote-text reply))))
+    (let ((leman-room-send-message-filter #'leman-room-send-org-filter))
+      (should (equal "#+begin_quote\nhello\nworld\n#+end_quote\n\n"
+                     (leman-room--quote-text message))))))
+
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."
   (let* ((room (make-leman-room :id "!room:example.com"))

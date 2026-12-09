@@ -1376,6 +1376,14 @@ are not in them, and they may not be open."
                    (car (leman-room--thread-events room "$root"))))
       (should (= 3 (length refreshed))))))
 
+(ert-deftest leman-thread-mode-browse-url-handler ()
+  "matrix.to links in a thread buffer are opened in Leman."
+  (with-temp-buffer
+    (leman-thread-mode)
+    (should (eq #'leman-room-browse-url
+                (browse-url-select-handler
+                 "https://matrix.to/#/%21R6vtFKRojStYSYV7jaFJQnDJgzlam217sKVNVJ8lN5s/$rNonIZ0ovSrra3qYaM-H3oOFNivHJFHSqQLVaJRN5QQ")))))
+
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."
   (let* ((room (make-leman-room :id "!room:example.com"))

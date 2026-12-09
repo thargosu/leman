@@ -1786,7 +1786,7 @@ ARGS are passed to `browse-url'."
     ;; Note that `browse-url-handlers' was added in 28.1; prior to that
     ;; `browse-url-browser-function' served double-duty.
     ;; TODO: Remove compat code when requiring Emacs >=28.
-    ;; (See also `leman-room-mode'.)
+    ;; (See also `leman-room--set-browse-url-handler'.)
     (cond ((boundp 'browse-url-handlers)
            (let ((browse-url-handlers (remove handler browse-url-handlers)))
              (apply #'browse-url url args)))
@@ -3193,6 +3193,22 @@ before the earliest-seen message)."
   :type 'hook
   :group 'leman-room)
 
+(defun leman-room--set-browse-url-handler ()
+  "Make matrix.to URLs in the current buffer open in Leman.
+See `leman-room-browse-url'."
+  ;; Note that `browse-url-handlers' was added in 28.1; prior to that
+  ;; `browse-url-browser-function' served double-duty.
+  ;; TODO: Remove compat code when requiring Emacs >=28.
+  (let ((handler (cons leman-room-matrix.to-url-regexp #'leman-room-browse-url)))
+    (if (boundp 'browse-url-handlers)
+        (setq-local browse-url-handlers (cons handler browse-url-handlers))
+      (setq-local browse-url-browser-function
+                  (cons handler
+                        (if (consp browse-url-browser-function)
+                            browse-url-browser-function
+                          (and browse-url-browser-function
+                               (list (cons "." browse-url-browser-function)))))))))
+
 (define-derived-mode leman-room-mode fundamental-mode
   `("Leman-Room"
     (:eval (unless (map-elt leman-syncs leman-session)
@@ -3219,19 +3235,7 @@ and erases the buffer.
         leman-ewoc (ewoc-create #'leman-room--pp-line "\n" "\n" 'nosep))
   ;; Prevent line/wrap-prefix formatting properties being included in copied text.
   (setq-local filter-buffer-substring-function #'leman-room--buffer-substring-filter)
-  ;; Set the URL handler.  Note that `browse-url-handlers' was added in 28.1;
-  ;; prior to that `browse-url-browser-function' served double-duty.
-  ;; TODO: Remove compat code when requiring Emacs >=28.
-  ;; (See also `leman-room-browse-url'.)
-  (let ((handler (cons leman-room-matrix.to-url-regexp #'leman-room-browse-url)))
-    (if (boundp 'browse-url-handlers)
-        (setq-local browse-url-handlers (cons handler browse-url-handlers))
-      (setq-local browse-url-browser-function
-                  (cons handler
-                        (if (consp browse-url-browser-function)
-                            browse-url-browser-function
-                          (and browse-url-browser-function
-                               (list (cons "." browse-url-browser-function))))))))
+  (leman-room--set-browse-url-handler)
   (setq-local completion-at-point-functions
               '(leman-room--complete-members-at-point leman-room--complete-rooms-at-point))
   (add-hook 'window-scroll-functions #'leman-room--prefetch-maybe nil t)
@@ -5784,7 +5788,8 @@ Its text has EVENT as property `leman-thread-event' (see
 Set while the thread is fetched; see `leman-room--view-thread'.")
 
 (define-derived-mode leman-thread-mode special-mode "Leman-Thread"
-  "Major mode for buffers showing a Leman thread.")
+  "Major mode for buffers showing a Leman thread."
+  (leman-room--set-browse-url-handler))
 
 (defun leman-room-refresh-thread ()
   "Refresh the current thread buffer."

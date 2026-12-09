@@ -35,6 +35,11 @@ inherited from upstream.)
   hides them until a new reply.
 + DONE Org/HTML composition for thread replies (see "Threads on room
   buffers", step 2).
++ DONE Rooms bridged to networks whose replies are all in threads
+  (kChat; ~leman-room-thread-only-bridge-protocols~): replies are sent
+  in the replied message's thread, and ~s t~ on a reply opens it, as
+  on the network.  Plain replies already in such rooms still show in
+  the room's timeline.
 + Make fetched thread replies use the normal E2EE decryption and retry
   path.  Encrypted replies currently have no visible relation until
   decrypted, so a thread fetch must not bypass that path.

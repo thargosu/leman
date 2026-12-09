@@ -1458,6 +1458,73 @@ sending features (compose buffer, Org, replies...) were missing."
         (leman-room-send-message room session :body "hi")
         (should-not (alist-get 'm.relates_to (pop sent)))))))
 
+(defun leman-tests--thread-only-room ()
+  "Return a room bridged to a network whose replies are all in threads."
+  (make-leman-room :id "!room:example.com"
+                   :state (list (make-leman-event
+                                 :type "m.bridge"
+                                 :content '((protocol . ((id . "mautrix-kchat"))))))))
+
+(ert-deftest leman-room--reply-thread-root-id ()
+  "Replies are in the thread of what they reply to, on thread-only networks.
+On kChat, replies are all in threads: a thread started on a reply
+in Leman was another thread than on kChat."
+  (let* ((session (make-leman-session :events (make-hash-table :test #'equal)))
+         (root (make-leman-event :id "$root" :type "m.room.message"
+                                 :content '((body . "root"))))
+         (reply (make-leman-event :id "$reply" :type "m.room.message"
+                                  :content '((body . "reply")
+                                             (m.relates_to . ((m.in_reply_to . ((event_id . "$root"))))))))
+         (reply-to-reply (make-leman-event
+                          :id "$reply2" :type "m.room.message"
+                          :content '((body . "reply 2")
+                                     (m.relates_to . ((m.in_reply_to . ((event_id . "$reply"))))))))
+         (in-thread (make-leman-event :id "$in-thread" :type "m.room.message"
+                                      :content '((body . "in thread")
+                                                 (m.relates_to . ((rel_type . "m.thread")
+                                                                  (event_id . "$other"))))))
+         (plain-room (make-leman-room :id "!plain:example.com"))
+         (thread-only-room (leman-tests--thread-only-room)))
+    (dolist (event (list root reply reply-to-reply in-thread))
+      (puthash (leman-event-id event) event (leman-session-events session)))
+    (should-not (leman-room--thread-only-p plain-room))
+    (should (leman-room--thread-only-p thread-only-room))
+    ;; Matrix: a reply roots its own thread.
+    (should (equal "$reply" (leman-room--reply-thread-root-id reply plain-room session)))
+    (should (equal "$other" (leman-room--reply-thread-root-id in-thread plain-room session)))
+    ;; kChat: it's in the thread of what it replies to, along the chain.
+    (should (equal "$root" (leman-room--reply-thread-root-id root thread-only-room session)))
+    (should (equal "$root" (leman-room--reply-thread-root-id reply thread-only-room session)))
+    (should (equal "$root" (leman-room--reply-thread-root-id reply-to-reply thread-only-room session)))
+    (should (equal "$other" (leman-room--reply-thread-root-id in-thread thread-only-room session)))))
+
+(ert-deftest leman-room-send-reply-in-thread-only-room ()
+  "Replies are sent in threads, on networks whose replies all are."
+  (let* ((room (leman-tests--thread-only-room))
+         (session (make-leman-session :user (make-leman-user :id "@me:example.com")
+                                      :events (make-hash-table :test #'equal)
+                                      :transaction-id 0))
+         (root (make-leman-event :id "$root" :origin-server-ts 1000 :type "m.room.message"
+                                 :sender (make-leman-user :id "@other:example.com")
+                                 :content '((msgtype . "m.text") (body . "root"))))
+         (leman-encrypt-send-content-function nil)
+         (sent nil))
+    (puthash "$root" root (leman-session-events session))
+    (cl-letf (((symbol-function #'leman-api)
+               (lambda (_session _endpoint &rest args)
+                 (push (json-read-from-string (plist-get args :data)) sent))))
+      (with-temp-buffer
+        (setq-local leman-room room
+                    leman-session session)
+        (leman-room-send-message room session :body "yes" :replying-to-event root)
+        (let ((relates-to (alist-get 'm.relates_to (pop sent))))
+          (should (equal "m.thread" (alist-get 'rel_type relates-to)))
+          (should (equal "$root" (alist-get 'event_id relates-to)))
+          (should (equal "$root" (map-nested-elt relates-to '(m.in_reply_to event_id)))))
+        ;; Other messages aren't.
+        (leman-room-send-message room session :body "hi")
+        (should-not (alist-get 'm.relates_to (pop sent)))))))
+
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."
   (let* ((room (make-leman-room :id "!room:example.com"))

@@ -1090,6 +1090,15 @@ that they are usually there by the time one scrolls up to them."
 E.g. when showing a thread's root in its room."
   :type 'natnum)
 
+(defcustom leman-room-thread-only-bridge-protocols '("mautrix-kchat")
+  "Protocols of bridged networks whose replies are all in threads.
+That is, the protocol IDs, in rooms' \"m.bridge\" state events, of
+networks that, like kChat or Mattermost, have no replies outside
+threads.  In rooms bridged to them, a reply to a message is sent
+in its thread, and a message that is a reply shows the thread of
+the message it replies to, as on the network."
+  :type '(repeat string))
+
 (defcustom leman-room-replace-edited-messages t
   "Replace edited messages with their new content.
 When nil, edited messages are displayed as new messages, leaving
@@ -2471,7 +2480,10 @@ otherwise use current room.
 REPLYING-TO-EVENT may be an event the message is in reply to; the
 message will reference it appropriately.  THREAD-ROOT-ID may be
 the root event ID of a thread to send the message in; by default,
-that of the thread shown in the current buffer.
+that of the thread shown in the current buffer.  In rooms bridged
+to networks whose replies are all in threads (see
+`leman-room-thread-only-bridge-protocols'), a reply is sent in
+the thread of REPLYING-TO-EVENT.
 
 If `leman-room-send-message-filter' is non-nil, the message's
 content alist is passed through it before sending.  This may be
@@ -2484,6 +2496,9 @@ the content (e.g. see `leman-room-send-org-filter')."
                     (leman-room-read-string prompt nil 'leman-room-message-history
                                             nil 'inherit-input-method))))
        (list leman-room leman-session :body body))))
+  (when (and replying-to-event (not thread-root-id)
+             (leman-room--thread-only-p room))
+    (setf thread-root-id (leman-room--reply-thread-root-id replying-to-event room session)))
   (leman-send-message room session :body body :formatted-body formatted-body
     :replying-to-event replying-to-event :thread-root-id thread-root-id
     :filter leman-room-send-message-filter
@@ -5570,15 +5585,17 @@ the room buffer."
 (defun leman-room-view-thread (&optional position)
   "View the thread at POSITION in the current room buffer.
 The thread root is the event at POSITION (the edited one, for an
-edit), or the event that a thread reply at POSITION relates to.
-A message without replies yet starts a new thread: reply in the
-thread view to create it."
+edit), or the event that a thread reply at POSITION relates to;
+or, in rooms bridged to networks whose replies are all in threads,
+the root of the thread a reply at POSITION is in (see
+`leman-room--reply-thread-root-id').  A message without replies
+yet starts a new thread: reply in the thread view to create it."
   (interactive "d")
   (pcase-let* ((event (ewoc-data (ewoc-locate leman-ewoc (or position (point))))))
     (unless (leman-event-p event)
       (user-error "No event at point"))
-    (leman-room--view-thread (or (leman-room--thread-root-id event)
-                                 (leman-room--original-event-id event)))))
+    (leman-room--view-thread (leman-room--reply-thread-root-id
+                              event leman-room leman-session))))
 
 (cl-defun leman-room--view-thread (root-id &key (room leman-room) (session leman-session)
                                             display-action goto-event-id)
@@ -5877,6 +5894,33 @@ On SESSION.  That is the latest reply, or the root without one."
                               (gethash root-id (leman-session-events session)))))
           (map-nested-elt summary '(latest_event event_id)))
         root-id)))
+
+(defun leman-room--thread-only-p (room)
+  "Return non-nil if ROOM is bridged to a network whose replies are in threads.
+See `leman-room-thread-only-bridge-protocols'."
+  (cl-loop for event in (leman-room-state room)
+           thereis (and (member (leman-event-type event) '("m.bridge" "uk.half-shot.bridge"))
+                        (member (map-nested-elt (leman-event-content event) '(protocol id))
+                                leman-room-thread-only-bridge-protocols))))
+
+(defun leman-room--reply-thread-root-id (event room session &optional depth)
+  "Return the root ID of the thread a reply to EVENT belongs in.
+In ROOM on SESSION.  That is EVENT's thread, if it is in one, or
+a thread rooted at EVENT (the edited event, for an edit).  In
+rooms whose replies are all in threads (see
+`leman-room--thread-only-p'), a reply is in the thread of the
+event it replies to.  DEPTH is the length of the reply chain
+followed so far."
+  (let* ((depth (or depth 0))
+         (original (leman--original-event-for event session))
+         (replied-id (map-nested-elt (leman-event-content original)
+                                     '(m.relates_to m.in_reply_to event_id))))
+    (or (leman--event-thread-root-id event session)
+        (and replied-id (< depth 20) (leman-room--thread-only-p room)
+             (if-let ((replied (gethash replied-id (leman-session-events session))))
+                 (leman-room--reply-thread-root-id replied room session (1+ depth))
+               replied-id))
+        (leman-event-id original))))
 
 (defun leman-room--add-thread-relation (content root-id room session)
   "Return message CONTENT made part of thread ROOT-ID in ROOM on SESSION.

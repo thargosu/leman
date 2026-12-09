@@ -1526,21 +1526,31 @@ in Leman was another thread than on kChat."
         (should-not (alist-get 'm.relates_to (pop sent)))))))
 
 (ert-deftest leman-room--quote-text ()
-  "Messages are quoted in the composition format's syntax."
-  (let ((message (make-leman-event :content '((body . "hello\nworld"))))
-        (edit (make-leman-event :content '((body . "* old")
-                                           (m.new_content . ((body . "new"))))))
+  "Messages are quoted as their room's network does.
+That is, on networks whose replies are threads, like kChat, as a
+link that it shows with a preview; otherwise as text, in the
+composition format's syntax."
+  (let ((plain-room (make-leman-room :id "!plain:example.com"))
+        (message (make-leman-event :id "$message" :content '((body . "hello\nworld"))))
+        (edit (make-leman-event :id "$edit"
+                                :content '((body . "* old")
+                                           (m.new_content . ((body . "new")))
+                                           (m.relates_to . ((rel_type . "m.replace")
+                                                            (event_id . "$message"))))))
         (reply (make-leman-event
                 :content '((body . "> <vv> first\n> second\n\nmy answer")
                            (m.relates_to . ((m.in_reply_to . ((event_id . "$x")))))))))
     (let ((leman-room-send-message-filter nil))
-      (should (equal "> hello\n> world\n\n" (leman-room--quote-text message)))
-      (should (equal "> new\n\n" (leman-room--quote-text edit)))
+      (should (equal "> hello\n> world\n\n" (leman-room--quote-text message plain-room)))
+      (should (equal "> new\n\n" (leman-room--quote-text edit plain-room)))
       ;; Without the fallback quote of the replied-to message.
-      (should (equal "> my answer\n\n" (leman-room--quote-text reply))))
+      (should (equal "> my answer\n\n" (leman-room--quote-text reply plain-room))))
     (let ((leman-room-send-message-filter #'leman-room-send-org-filter))
       (should (equal "#+begin_quote\nhello\nworld\n#+end_quote\n\n"
-                     (leman-room--quote-text message))))))
+                     (leman-room--quote-text message plain-room))))
+    ;; kChat: a link to the message (the edited one, for an edit).
+    (should (equal "https://matrix.to/#/%21room%3Aexample.com/$message\n"
+                   (leman-room--quote-text edit (leman-tests--thread-only-room))))))
 
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."

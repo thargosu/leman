@@ -2676,11 +2676,24 @@ Interactively, to event at point."
         ;; as :replying-to-event.
         (leman-room-send-message room session :body body :replying-to-event event)))))
 
-(defun leman-room--quote-text (event)
-  "Return the text of message EVENT quoted, to begin a new message.
-The quote's syntax is that of the composition format (see
-`leman-room-send-message-filter').  A reply's fallback quote of
-the message it replies to is left out."
+(defun leman-room--quote-text (event room)
+  "Return message EVENT in ROOM quoted, to begin a new message.
+In rooms bridged to networks whose replies are all in threads
+(see `leman-room--thread-only-p'), that is a link to EVENT, which,
+like those networks' (e.g. kChat's) own quotes, they show with a
+preview of the message.  Otherwise, it is EVENT's text, quoted in
+the composition format's syntax (see
+`leman-room-send-message-filter'), leaving out a reply's fallback
+quote of the message it replies to."
+  (if (leman-room--thread-only-p room)
+      (format "https://matrix.to/#/%s/%s\n"
+              (url-hexify-string (leman-room-id room))
+              (leman-room--original-event-id event))
+    (leman-room--quote-body event)))
+
+(defun leman-room--quote-body (event)
+  "Return the text of message EVENT quoted.
+See `leman-room--quote-text'."
   (let* ((content (leman-event-content event))
          (body (string-trim (or (map-nested-elt content '(m.new_content body))
                                 (alist-get 'body content)
@@ -2697,10 +2710,10 @@ the message it replies to is left out."
   "Write a new message quoting EVENT, in a compose buffer.
 Interactively, quote the message at point.  As other clients'
 \"Quote\" action, this is not a reply: the new message only
-begins with EVENT's text, quoted."
+begins with EVENT quoted (see `leman-room--quote-text')."
   (interactive (list (leman-room--event-at (point))))
   (leman-room-compose-message leman-room leman-session
-                              :body (leman-room--quote-text event)))
+                              :body (leman-room--quote-text event leman-room)))
 
 (when (assoc "emoji" input-method-alist)
   (defun leman-room-use-emoji-input-method ()

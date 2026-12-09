@@ -720,25 +720,50 @@ text property for toggling."
     (funcall render "<img src=\"mxc://example.com/photo\" alt=\"photo\" height=\"200\">")
     (should (equal '(:width nil :height 200) (pop flags)))))
 
-(ert-deftest leman-room--insert-thread-event-animates-images ()
-  "Images in thread buffers are animated, as in room buffers."
-  (let ((leman-session (make-leman-session :user (make-leman-user :id "@me:example.com")))
-        (leman-room (make-leman-room :id "!room:example.com"))
-        (animated nil))
-    (cl-letf (((symbol-function 'leman-room--format-message-body)
-               (lambda (&rest _) "body"))
-              ((symbol-function 'leman-room--format-sender-header)
-               (lambda (&rest _) "Alice"))
-              ((symbol-function 'leman-room--format-reactions)
-               (lambda (&rest _) "👍 1\n"))
-              ((symbol-function 'leman-room--animate-images)
-               (lambda (beg end) (push (buffer-substring-no-properties beg end) animated))))
-      (with-temp-buffer
-        (leman-room--insert-thread-event
-         (make-leman-event :id "$e" :type "m.room.message"
-                           :sender (make-leman-user :id "@alice:example.com")))
-        ;; Both the body and the reactions.
-        (should (equal '("\nAlice\nbody\n👍 1\n") animated))))))
+(ert-deftest leman-room--render-thread ()
+  "Thread buffers show their events as room buffers do.
+They were drawn by hand, so room features (e.g. editing, deleting,
+the sender header layout) had to be ported to them, or were
+missing."
+  (let* ((sender (make-leman-user :id "@other:example.com"))
+         (room (make-leman-room :id "!room:example.com"))
+         (session (make-leman-session :user (make-leman-user :id "@me:example.com")
+                                      :events (make-hash-table :test #'equal)))
+         (root (make-leman-event :id "$root" :origin-server-ts 1000
+                                 :type "m.room.message" :sender sender
+                                 :content '((msgtype . "m.text") (body . "the root"))))
+         (reply (make-leman-event :id "$reply" :origin-server-ts 2000
+                                  :type "m.room.message" :sender sender
+                                  :content '((msgtype . "m.text") (body . "the reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (later (make-leman-event :id "$later" :origin-server-ts 3000
+                                  :type "m.room.message" :sender sender
+                                  :content '((msgtype . "m.text") (body . "later reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (leman-room-sender-in-headers t)
+         (leman-room-message-format-spec "%B%r%T"))
+    (puthash "$root" root (leman-session-events session))
+    (leman-room--add-thread-event reply room)
+    (with-temp-buffer
+      (leman-thread-mode)
+      (setf leman-thread-root-id "$root"
+            leman-room room
+            leman-session session)
+      (leman-room--render-thread (current-buffer) root)
+      ;; Events are EWOC nodes, in order, under a sender header.
+      (should (equal (list root reply)
+                     (cl-remove-if-not #'leman-event-p (ewoc-collect leman-ewoc #'always))))
+      (should (cl-some #'leman-room-sender-header-p (ewoc-collect leman-ewoc #'always)))
+      ;; The root's chip leads to this buffer: not shown.
+      (should-not (string-search "1 reply" (buffer-string)))
+      ;; Point stays on its event when the thread is re-rendered.
+      (goto-char (leman-room--event-position "$reply"))
+      (leman-room--add-thread-event later room)
+      (leman-room--render-thread (current-buffer) root)
+      (should (eq reply (leman-room--event-at (point))))
+      (should (string-search "later reply" (buffer-string))))))
 
 (ert-deftest leman-room--format-reactions-custom-emoji-pack-shortcode ()
   "Custom-emoji reactions without an image show the pack's shortcode."
@@ -1237,6 +1262,7 @@ displayed."
                                  :sender (make-leman-user :id "@me:example.com")
                                  :content '((msgtype . "m.text") (body . "root"))))
          (reply (make-leman-event :id "$reply" :origin-server-ts 2000
+                                  :type "m.room.message"
                                   :sender (make-leman-user :id "@other:example.com")
                                   :content '((msgtype . "m.image")
                                              (body . "photo.jpg")
@@ -1414,9 +1440,11 @@ are not in them, and they may not be open."
           (goto-char (point-min))
           (search-forward "the reply")
           (should (eq reply (leman-room--event-at (point))))
-          (pcase-let ((`(,start . ,end) (leman-room--thread-event-bounds (point))))
-            (should (string-search "the reply" (buffer-substring start end)))
-            (should-not (string-search "root" (buffer-substring start end))))
+          (leman-room-with-highlighted-event-at (point)
+            (let ((highlighted (buffer-substring (overlay-start leman-room-replying-to-overlay)
+                                                 (overlay-end leman-room-replying-to-overlay))))
+              (should (string-search "the reply" highlighted))
+              (should-not (string-search "root" highlighted))))
           (cl-letf (((symbol-function #'leman-api)
                      (lambda (_session endpoint &rest args)
                        (push (cons endpoint (json-read-from-string (plist-get args :data)))
@@ -1424,9 +1452,7 @@ are not in them, and they may not be open."
             (leman-room-send-reaction "👍" (point)))
           (should (= 1 (length sent)))
           (should (string-search "/send/m.reaction/" (caar sent)))
-          (should (equal "$reply" (map-nested-elt (cdar sent) '(m.relates_to event_id))))
-          (goto-char (point-max))
-          (should-error (leman-room--event-at (point)) :type 'user-error))
+          (should (equal "$reply" (map-nested-elt (cdar sent) '(m.relates_to event_id)))))
       (kill-buffer buffer))))
 
 (defun leman-tests--emote-pack (state-key images)
@@ -2263,31 +2289,6 @@ read receipts that cover it."
         (should (string-match-p (format-time-string "%Y-%m-%d %H:%M:%S" 1694000000)
                                 (get-text-property (string-match-p expected header)
                                                    'help-echo header)))))))
-
-(ert-deftest leman-room--thread-event-uses-sender-header ()
-  "Thread events use the timeline's avatar and timestamp styling."
-  (let* ((sender (make-leman-user :id "@vv:x.org" :displayname "Vincent"))
-         (event (make-leman-event :sender sender
-                                  :origin-server-ts 1694000000000
-                                  :content '((msgtype . "m.text") (body . "hello"))))
-         (leman-room (make-leman-room :id "!room:example.com"))
-         (leman-session (make-leman-session :user (make-leman-user :id "@me:x.org")))
-         (leman-room-timestamp-format "%H:%M:%S")
-         (leman-room-timestamp-show-day nil))
-    (cl-letf (((symbol-function 'leman-room--user-avatar)
-               (lambda (_user _session) "avatar ")))
-      (with-temp-buffer
-        (leman-room--insert-thread-event event)
-        (let* ((thread-event (buffer-string))
-               (timestamp (format-time-string leman-room-timestamp-format 1694000000))
-               (timestamp-pos (string-match-p timestamp thread-event)))
-          ;; The header itself starts with a newline (the breathing
-          ;; room above timeline headers); --insert-thread-event adds
-          ;; its own, so there are two at the start of the buffer.
-          (should (equal (substring-no-properties thread-event)
-                         (format "\n\navatar Vincent %s\nhello\n" timestamp)))
-          (should (eq (get-text-property timestamp-pos 'face thread-event)
-                      'leman-room-timestamp)))))))
 
 (ert-deftest leman-room--shield-image-cache-uses-visual-parameters ()
   "Shield images are not reused across font sizes or theme colors."

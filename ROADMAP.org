@@ -16,6 +16,7 @@ inherited from upstream.)
 | Unread threads                | done   | Inbox section; read positions in account data; bridge-published unreads |
 | Inbox                         | done   | Unread rooms and threads; rooms opened side by side |
 | Threads, phase 2              | next   | See below                                          |
+| Threads on room buffers       | now    | Stop duplicating the room view; see below          |
 | E2EE, phase 1 (decrypt)       | done   | Agent + sync integration; verified against a real homeserver |
 | E2EE, phase 2 (encrypt-send)  | done   | Messages and emotes, fail-closed; Element/FluffyChat interop |
 | E2EE, phase 3 (verify)        | done   | Emoji SAS, cross-signing import, shields; QR is a follow-up |
@@ -38,6 +39,70 @@ inherited from upstream.)
   decrypted, so a thread fetch must not bypass that path.
 + Clean up redacted thread replies and live-update open views for edits
   and redactions (new replies via sync already update them).
+
+* Threads on room buffers
+
+Thread buffers are a parallel implementation of the room view:
+~leman-thread-mode~ derives from ~special-mode~, draws text directly
+(events marked with a ~leman-thread-event~ property) instead of using
+the room's EWOC, and has its own keymap of 7 commands.  So every room
+feature must be ported to threads, or is missing there:
+
++ Buffer setup from ~leman-room-mode~ (matrix.to links: fixed by
+  hand in c0f22d1; completion, drag and drop, copy filtering still
+  missing).
++ Commands working on the event at point use ~ewoc-locate~: edit,
+  delete, reply, view source, download, goto next/previous.  Only
+  ~leman-room--event-at~ and ~leman-room-highlight-event-at~ have
+  thread branches (~derived-mode-p 'leman-thread-mode~).
++ Formatting: sender headers, day separators, coalescing, margins
+  and timestamps come from the EWOC printer; threads call the
+  formatters by hand.
++ Sending: thread replies are minibuffer-only; no compose buffer,
+  Org, emotes, files or images in threads.
++ Live updates: room buffers invalidate one node, threads re-render
+  everything (losing point), and some updates only reach room
+  buffers (e.g. late decryption, ~leman--decrypt-event~ path).
++ Thread edits are applied in three places (room message handler,
+  fetched-thread processing, ~leman-room--add-timeline-thread-events~),
+  and thread reactions in two (room reaction handler, event hook).
+
+~leman-threads.el~ (unread tracking, per-thread read positions) is
+not duplication: it stays.
+
+The model to follow is ~leman-room-occur-mode~: a ~leman-room-mode~
+buffer showing a subset of the room's events.
+
+** Step 1: Thread buffers on the room's EWOC (DONE)
++ ~leman-thread-mode~ derives from ~leman-room-mode~.  The thread is
+  rendered by inserting its root and replies with
+  ~leman-room--insert-event~; point stays on its event across
+  re-renders.
++ Room-only behaviour disabled in threads: history prefetch, room
+  read markers and receipts, the thread chip on the root.
++ Remove the text-property layer (~leman-thread-event~,
+  ~leman-room--insert-thread-event~, ~--thread-event-bounds~,
+  ~--thread-event-position~) and the ~derived-mode-p~ branches.
++ Gains: edit, delete, view source, download, navigation in threads.
+
+** Step 2: Send through the room's commands
++ The thread relation is added by ~leman-room-send-message~ (and
+  emote, file, image, compose buffer) when sent from a thread
+  buffer; replies to an event in the thread are real replies
+  (~is_falling_back~ false).
++ Drop ~leman-room-reply-in-thread~'s minibuffer special case.
+  (Closes "Org/HTML composition for thread replies" above.)
+
+** Step 3: Live updates like room buffers
++ Insert new replies and invalidate changed nodes instead of
+  re-rendering; one helper returns all buffers showing a room's
+  event (room buffer and thread buffers) for decryption, images,
+  edits and redactions.  (Closes the live-update item above.)
+
+** Step 4: One event pipeline (to evaluate)
++ Feed thread buffers through ~leman-room--process-events~ with a
+  per-buffer filter, so edits, reactions and redactions use the
+  room handlers, and the threads table only indexes replies by root.
 
 * E2EE
 

@@ -1320,22 +1320,19 @@ constant throughout STRING."
   "Highlight event at POSITION using `leman-room-replying-to-overlay'.
 See `leman-room-with-highlighted-event-at'."
   ;; MAYBE: Accept a marker for POSITION.
-  (if (derived-mode-p 'leman-thread-mode)
-      (pcase-let ((`(,start . ,end) (leman-room--thread-event-bounds position)))
-        (setf leman-room-replying-to-overlay (make-overlay start end)))
-    (let* ((node (ewoc-locate leman-ewoc position))
-           (event (ewoc-data node)))
-      (unless (and (leman-event-p event)
-                   (leman-event-id event))
-        (error "No event at point"))
-      (setf leman-room-replying-to-overlay
-            (make-overlay (ewoc-location node)
-                          ;; NOTE: It doesn't seem possible to get the end position of
-                          ;; a node, so if there is no next node, we use point-max.
-                          ;; But this might break if we were to use an EWOC footer.
-                          (if (ewoc-next leman-ewoc node)
-                              (ewoc-location (ewoc-next leman-ewoc node))
-                            (point-max))))))
+  (let* ((node (ewoc-locate leman-ewoc position))
+         (event (ewoc-data node)))
+    (unless (and (leman-event-p event)
+                 (leman-event-id event))
+      (error "No event at point"))
+    (setf leman-room-replying-to-overlay
+          (make-overlay (ewoc-location node)
+                        ;; NOTE: It doesn't seem possible to get the end position of
+                        ;; a node, so if there is no next node, we use point-max.
+                        ;; But this might break if we were to use an EWOC footer.
+                        (if (ewoc-next leman-ewoc node)
+                            (ewoc-location (ewoc-next leman-ewoc node))
+                          (point-max)))))
   (overlay-put leman-room-replying-to-overlay 'face 'highlight))
 
 (defun leman-room-unhighlight-event ()
@@ -1376,8 +1373,8 @@ room, and the session.  See macro
 
 (defvar leman-room--format-spec-active nil
   "Format spec being expanded by `leman-room--format-message'.
-Bound to nil when an event body is formatted directly (e.g. in
-thread buffers), which implies a header-style layout.")
+Bound to nil when an event body is formatted directly, which
+implies a header-style layout.")
 
 (defmacro leman-room-define-event-formatter (char docstring &rest body)
   "Define an event formatter for CHAR with DOCSTRING and BODY.
@@ -1863,16 +1860,9 @@ in Léman, or visit the link URL in your web browser."))
   "Go to EVENT-ID in current buffer."
   (interactive)
   (cl-labels ((goto-event (event-id)
-                ;; An edited message is shown by its edit, so match the
-                ;; edited message's ID too.
-                (if-let ((node (leman-room--ewoc-last-matching leman-ewoc
-                                 (lambda (data)
-                                   (and (leman-event-p data)
-                                        (or (equal event-id (leman-event-id data))
-                                            (equal event-id
-                                                   (leman-room--original-event-id data))))))))
+                (if-let ((position (leman-room--event-position event-id)))
                     (progn (push-mark)
-                           (goto-char (ewoc-location node)))
+                           (goto-char position))
                   (user-error "Event %s is not shown in this room" event-id))))
     (if-let ((event (or (cl-find event-id (leman-room-timeline leman-room)
                                  :key #'leman-event-id :test #'equal)
@@ -3010,19 +3000,28 @@ To be used in `leman-room-view-hook', which see."
     (error "Event not found in buffer: %S" (leman-event-id event))))
 
 (defun leman-room--event-at (pos)
-  "Return event at POS or signal an error.
-Works in room and thread buffers."
+  "Return event at POS or signal an error."
   ;; TODO: Use this where appropriate.
-  (if (derived-mode-p 'leman-thread-mode)
-      (or (get-text-property pos 'leman-thread-event)
-          (user-error "No event at point"))
-    (save-excursion
-      (goto-char pos)
-      (cl-assert leman-ewoc)
-      (let ((data (ewoc-data (ewoc-locate leman-ewoc))))
-        (cl-typecase data
-          (leman-event data)
-          (otherwise (user-error "No event at point")))))))
+  (save-excursion
+    (goto-char pos)
+    (cl-assert leman-ewoc)
+    (let ((data (when-let ((node (ewoc-locate leman-ewoc)))
+                  (ewoc-data node))))
+      (cl-typecase data
+        (leman-event data)
+        (otherwise (user-error "No event at point"))))))
+
+(defun leman-room--event-position (event-id)
+  "Return the position of EVENT-ID's node in the current buffer, or nil.
+An edited message is shown by its edit, so the edited message's
+ID matches too."
+  (when-let ((node (leman-room--ewoc-last-matching leman-ewoc
+                     (lambda (data)
+                       (and (leman-event-p data)
+                            (or (equal event-id (leman-event-id data))
+                                (equal event-id
+                                       (leman-room--original-event-id data))))))))
+    (ewoc-location node)))
 
 (defun leman-room--process-retro-chunk (chunk session)
   "Process \"dir=b\" CHUNK of events for SESSION.
@@ -5513,7 +5512,9 @@ the room buffer."
          (summary (leman-room--thread-summary root))
          (count (max (length local-events)
                      (or (alist-get 'count summary) 0))))
-    (if (> count 0)
+    (if (and (> count 0)
+             ;; Not in the thread's own buffer.
+             (not (equal root-id leman-thread-root-id)))
         (let* ((latest-event (or (car (cl-sort (copy-sequence local-events) #'> :key #'leman-event-origin-server-ts))
                                  ;; NOTE: The summary's "latest_event" is
                                  ;; a raw event alist; make it into an
@@ -5580,7 +5581,12 @@ event of the thread, and kept there until the thread is fetched."
     (leman-room--add-timeline-thread-events room session root-id)
     (with-current-buffer buffer
       (unless (derived-mode-p 'leman-thread-mode)
-        (leman-thread-mode))
+        (leman-thread-mode)
+        ;; As in room buffers (see `leman-room--buffer').
+        (when leman-room-sender-in-left-margin
+          (setq-local leman-room-left-margin-width
+                      (leman-room--sender-margin-width room)
+                      left-margin-width leman-room-left-margin-width)))
       (setf leman-thread-root-id root-id
             leman-room room
             leman-session session
@@ -5690,95 +5696,65 @@ pagination token, for the following pages."
       ("m.replace" (leman-room--replace-thread-event event room)))))
 
 (defun leman-room--render-thread (buffer root-event)
-  "Render in BUFFER the thread rooted at ROOT-EVENT."
+  "Render in BUFFER the thread rooted at ROOT-EVENT.
+The root and its replies are inserted as in room buffers.  Point,
+in each window showing BUFFER, stays on its event; or moves to
+`leman-thread--goto-event-id', if set."
   (with-current-buffer buffer
-    (let ((inhibit-read-only t)
-          (events (leman-room--thread-events leman-room (leman-event-id root-event))))
-      (erase-buffer)
-      (insert (propertize "Thread:\n" 'face 'leman-room-name))
-      ;; Root event.
-      (leman-room--insert-thread-event root-event)
-      ;; Replies, oldest first.
-      (dolist (event (cl-sort (copy-sequence events) #'< :key #'leman-event-origin-server-ts))
-        (leman-room--insert-thread-event event))
-      (goto-char (point-max))
-      (insert (propertize (format "\n%s" (concat (propertize "RET" 'face 'help-key-binding)
-                                                 " Reply in thread  "
-                                                 (propertize "o" 'face 'help-key-binding)
-                                                 " Show in room  "
-                                                 (propertize "s r" 'face 'help-key-binding)
-                                                 " React  "
-                                                 (propertize "g" 'face 'help-key-binding)
-                                                 " Refresh  "
-                                                 (propertize "q" 'face 'help-key-binding)
-                                                 " Quit"))
-                          'face 'leman-room-timestamp))
-      (when-let ((position (and leman-thread--goto-event-id
-                                (leman-room--thread-event-position
-                                 leman-thread--goto-event-id))))
-        (goto-char position)
-        (dolist (window (get-buffer-window-list buffer nil t))
-          (set-window-point window position))))))
+    (let* ((inhibit-read-only t)
+           (events (leman-room--thread-events leman-room (leman-event-id root-event)))
+           (event-id-at (lambda (position)
+                          (when-let ((node (ewoc-locate leman-ewoc position))
+                                     ((leman-event-p (ewoc-data node))))
+                            (leman-event-id (ewoc-data node)))))
+           (window-events (cl-loop for window in (get-buffer-window-list buffer nil t)
+                                   collect (cons window (funcall event-id-at
+                                                                 (window-point window)))))
+           (point-event (funcall event-id-at (point))))
+      (ewoc-filter leman-ewoc #'ignore)
+      (let ((leman-room--defer-day-separators t))
+        ;; The root is a placeholder until it is fetched.
+        (when (leman-event-type root-event)
+          (leman-room--insert-event root-event))
+        (dolist (event events)
+          (leman-room--insert-event event)))
+      (leman-room--insert-day-separators leman-ewoc)
+      (cl-flet ((position-of (event-id)
+                  (or (and leman-thread--goto-event-id
+                           (leman-room--event-position leman-thread--goto-event-id))
+                      (and event-id (leman-room--event-position event-id))
+                      (point-max))))
+        (goto-char (position-of point-event))
+        (pcase-dolist (`(,window . ,event-id) window-events)
+          (set-window-point window (position-of event-id)))))))
 
-(defun leman-room--thread-event-position (event-id)
-  "Return the start of EVENT-ID's text in the current thread buffer, or nil."
-  (cl-loop for position = (point-min)
-           then (next-single-property-change position 'leman-thread-event)
-           while position
-           for event = (get-text-property position 'leman-thread-event)
-           when (and event
-                     (or (equal event-id (leman-event-id event))
-                         (equal event-id (leman-room--original-event-id event))))
-           return position))
-
-(defun leman-room--insert-thread-event (event)
-  "Insert EVENT into the current thread buffer.
-Its text has EVENT as property `leman-thread-event' (see
-`leman-room--event-at')."
-  (let ((body (or (leman-room--format-message-body event leman-session)
-                  ""))
-        (beg (point))
-        (start (1+ (point))))
-    (insert "\n"
-            (leman-room--format-sender-header event leman-session)
-            "\n"
-            body
-            ;; The newline takes the body's extending faces, so that,
-            ;; e.g. a code block's background reaches the window's
-            ;; edge on its last line too.
-            (propertize "\n" 'face (and (not (string-empty-p body))
-                                        (leman-room--extending-faces
-                                         (get-text-property (1- (length body))
-                                                            'face body)))))
-    (when-let ((reactions (leman-room--format-reactions event leman-room)))
-      (unless (string-empty-p reactions)
-        (insert reactions)))
-    (put-text-property start (point) 'leman-thread-event event)
-    ;; As in room buffers (see `leman-room--pp-thing').
-    (leman-room--animate-images beg (point))))
-
-(defun leman-room--thread-event-bounds (position)
-  "Return (START . END) of the event's text at POSITION in a thread buffer."
-  (let ((event (leman-room--event-at position)))
-    (cons (if (and (> position (point-min))
-                   (eq event (get-text-property (1- position) 'leman-thread-event)))
-              (previous-single-property-change position 'leman-thread-event
-                                               nil (point-min))
-            position)
-          (next-single-property-change position 'leman-thread-event
-                                       nil (point-max)))))
+(defun leman-room--thread-footer ()
+  "Return the footer of thread buffers, listing their main keys."
+  (propertize (concat (propertize "RET" 'face 'help-key-binding)
+                      " Reply in thread  "
+                      (propertize "o" 'face 'help-key-binding)
+                      " Show in room  "
+                      (propertize "s r" 'face 'help-key-binding)
+                      " React  "
+                      (propertize "g" 'face 'help-key-binding)
+                      " Refresh  "
+                      (propertize "q" 'face 'help-key-binding)
+                      " Quit")
+              'face 'leman-room-timestamp))
 
 (defvar leman-thread-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'leman-room-reply-in-thread)
     (define-key map (kbd "S-<return>") #'leman-room-reply-in-thread)
-    (define-key map (kbd "r") #'leman-room-reply-in-thread)
     (define-key map (kbd "g") #'leman-room-refresh-thread)
     (define-key map (kbd "o") #'leman-room-thread-goto-root)
-    (define-key map (kbd "s r") #'leman-room-send-reaction)
-    (define-key map (kbd "q") #'quit-window)
+    ;; Room read markers don't apply to thread replies.
+    (define-key map [remap leman-room-mark-read] #'leman-room-thread-mark-read)
+    (define-key map [remap leman-room-scroll-up-mark-read] #'scroll-up-command)
+    (define-key map [remap leman-room-goto-fully-read-marker] #'ignore)
     map)
-  "Keymap for Leman thread buffers.")
+  "Keymap for Leman thread buffers.
+Its parent is `leman-room-mode-map'.")
 
 (defvar-local leman-thread-root-id nil
   "Event ID of the thread root shown in the current thread buffer.")
@@ -5787,9 +5763,21 @@ Its text has EVENT as property `leman-thread-event' (see
   "Event ID to move point to when the current thread buffer is rendered.
 Set while the thread is fetched; see `leman-room--view-thread'.")
 
-(define-derived-mode leman-thread-mode special-mode "Leman-Thread"
-  "Major mode for buffers showing a Leman thread."
-  (leman-room--set-browse-url-handler))
+(define-derived-mode leman-thread-mode leman-room-mode "Leman-Thread"
+  "Major mode for buffers showing a Leman thread.
+Like `leman-room-mode', but showing a thread's root and replies.
+
+\\{leman-thread-mode-map}"
+  ;; Earlier room messages are not part of the thread.
+  (remove-hook 'window-scroll-functions #'leman-room--prefetch-maybe t)
+  (leman-room--ewoc-set-hf leman-ewoc
+                           (propertize "Thread:" 'face 'leman-room-name)
+                           (leman-room--thread-footer)))
+
+(defun leman-room-thread-mark-read ()
+  "Mark the current buffer's thread read."
+  (interactive)
+  (leman-threads-mark-read leman-room leman-session leman-thread-root-id))
 
 (defun leman-room-refresh-thread ()
   "Refresh the current thread buffer."
@@ -5949,7 +5937,8 @@ Format defaults to `leman-room-message-format-spec', which see."
         (right-margin-width leman-room-right-margin-width)
         ;; Read in the calling buffer, which may have it set locally
         ;; (e.g. by `leman-room-set-message-format').
-        (sender-in-headers leman-room-sender-in-headers))
+        (sender-in-headers leman-room-sender-in-headers)
+        (thread-root-id leman-thread-root-id))
     (cl-labels ((expand-format-spec ()
                   ;; Copied from `format-spec'.
                   (insert format)
@@ -5984,9 +5973,10 @@ Format defaults to `leman-room-message-format-spec', which see."
                 (setq buffer-undo-list t)
                 (current-buffer)))
         (erase-buffer)
-        ;; Pretend this is a room buffer.
+        ;; Pretend this is a room buffer (or a thread buffer).
         (setf leman-session session
-              leman-room room)
+              leman-room room
+              leman-thread-root-id thread-root-id)
         ;; HACK: Setting these buffer-locally in a temp buffer is ugly.
         (setq-local leman-room-left-margin-width left-margin-width)
         (setq-local leman-room-right-margin-width right-margin-width)

@@ -1410,6 +1410,54 @@ are not in them, and they may not be open."
                 (browse-url-select-handler
                  "https://matrix.to/#/%21R6vtFKRojStYSYV7jaFJQnDJgzlam217sKVNVJ8lN5s/$rNonIZ0ovSrra3qYaM-H3oOFNivHJFHSqQLVaJRN5QQ")))))
 
+(ert-deftest leman-room-send-message-in-thread-buffer ()
+  "Messages sent from a thread buffer are sent in its thread.
+Thread replies used their own minibuffer command, so the room's
+sending features (compose buffer, Org, replies...) were missing."
+  (let* ((me (make-leman-user :id "@me:example.com"))
+         (other (make-leman-user :id "@other:example.com"))
+         (room (make-leman-room :id "!room:example.com"))
+         (session (make-leman-session :user me
+                                      :events (make-hash-table :test #'equal)
+                                      :transaction-id 0))
+         (root (make-leman-event :id "$root" :origin-server-ts 1000
+                                 :type "m.room.message" :sender other
+                                 :content '((msgtype . "m.text") (body . "root"))))
+         (reply (make-leman-event :id "$reply" :origin-server-ts 2000
+                                  :type "m.room.message" :sender other
+                                  :content '((msgtype . "m.text") (body . "the reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (leman-encrypt-send-content-function nil)
+         (sent nil))
+    (puthash "$root" root (leman-session-events session))
+    (leman-room--add-thread-event reply room)
+    (cl-letf (((symbol-function #'leman-api)
+               (lambda (_session _endpoint &rest args)
+                 (push (json-read-from-string (plist-get args :data)) sent))))
+      (with-temp-buffer
+        (leman-thread-mode)
+        (setf leman-thread-root-id "$root"
+              leman-room room
+              leman-session session)
+        ;; A new message falls back to replying to the latest event,
+        ;; for clients without threads.
+        (leman-room-send-message room session :body "hi")
+        (should (equal '((rel_type . "m.thread") (event_id . "$root")
+                         (m.in_reply_to . ((event_id . "$reply")))
+                         (is_falling_back . t))
+                       (alist-get 'm.relates_to (pop sent))))
+        ;; A reply is a real one, within the thread.
+        (leman-room-send-message room session :body "yes" :replying-to-event root)
+        (let ((relates-to (alist-get 'm.relates_to (pop sent))))
+          (should (equal "m.thread" (alist-get 'rel_type relates-to)))
+          (should (equal "$root" (map-nested-elt relates-to '(m.in_reply_to event_id))))
+          (should-not (alist-get 'is_falling_back relates-to))))
+      ;; Not from a thread buffer: not in a thread.
+      (with-temp-buffer
+        (leman-room-send-message room session :body "hi")
+        (should-not (alist-get 'm.relates_to (pop sent)))))))
+
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."
   (let* ((room (make-leman-room :id "!room:example.com"))

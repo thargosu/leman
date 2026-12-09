@@ -33,7 +33,8 @@ inherited from upstream.)
   that don't forward receipts to appservices (Conduit, MSC2409),
   threads read in Leman stay unread on the bridged network; Leman
   hides them until a new reply.
-+ Org/HTML composition for thread replies (currently single-line minibuffer).
++ DONE Org/HTML composition for thread replies (see "Threads on room
+  buffers", step 2).
 + Make fetched thread replies use the normal E2EE decryption and retry
   path.  Encrypted replies currently have no visible relation until
   decrypted, so a thread fetch must not bypass that path.
@@ -85,7 +86,7 @@ buffer showing a subset of the room's events.
   ~--thread-event-position~) and the ~derived-mode-p~ branches.
 + Gains: edit, delete, view source, download, navigation in threads.
 
-** Step 2: Send through the room's commands
+** Step 2: Send through the room's commands (DONE)
 + The thread relation is added by ~leman-room-send-message~ (and
   emote, file, image, compose buffer) when sent from a thread
   buffer; replies to an event in the thread are real replies

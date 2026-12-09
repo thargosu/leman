@@ -1272,8 +1272,8 @@ possibly encrypted and TYPE the type to send it as (e.g.
 the E2EE integration.")
 
 (cl-defun leman-send-message (room session
-                                   &key body formatted-body replying-to-event filter then
-                                   (msgtype "m.text"))
+                                   &key body formatted-body replying-to-event
+                                   thread-root-id filter then (msgtype "m.text"))
   "Send message to ROOM on SESSION with BODY and FORMATTED-BODY.
 MSGTYPE is the message's type (\"m.text\" by default, e.g.
 \"m.emote\" for emotes).  THEN may be a function to call after the
@@ -1283,10 +1283,14 @@ for ROOM, SESSION, CONTENT, and DATA.
 REPLYING-TO-EVENT may be an event the message is
 in reply to; the message will reference it appropriately.
 
+THREAD-ROOT-ID may be the root event ID of a thread the message
+is sent in.
+
 FILTER may be a function through which to pass the message's
 content object before sending (see,
 e.g. `leman-room-send-org-filter')."
-  (declare (indent defun))
+  (declare (indent defun)
+           (function leman-room--add-thread-relation "leman-room"))
   (cl-assert (not (string-empty-p body)))
   (cl-assert (or (not formatted-body) (not (string-empty-p formatted-body))))
   (pcase-let* (((cl-struct leman-room (id room-id)) room)
@@ -1305,6 +1309,9 @@ e.g. `leman-room-send-org-filter')."
     (when replying-to-event
       (setf replying-to-event (leman--original-event-for replying-to-event session)
             content (leman--add-reply content replying-to-event room)))
+    (when thread-root-id
+      ;; After the reply, which stays one within the thread.
+      (setf content (leman-room--add-thread-relation content thread-root-id room session)))
     ;; E2EE: encrypt the content when the room requires it (the
     ;; function also determines the event type to send).
     (when leman-encrypt-send-content-function

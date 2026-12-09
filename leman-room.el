@@ -1957,8 +1957,12 @@ the mxc:// URI of the uploaded ciphertext."
                  "iv" iv
                  "hashes" (leman-alist "sha256" sha256))))
 
-(cl-defun leman-room-send-file (file body room session &key (msgtype "m.file"))
+(cl-defun leman-room-send-file (file body room session
+                                     &key (msgtype "m.file")
+                                     (thread-root-id
+                                      (leman-room--current-thread-root-id room)))
   "Send FILE to ROOM on SESSION, using message BODY and MSGTYPE.
+THREAD-ROOT-ID is as in `leman-room-send-message'.
 In an encrypted room, FILE is encrypted before upload (spec:
 \"Sending encrypted attachments\"): the ciphertext is uploaded and
 the event references it with a \"file\" object carrying the key,
@@ -2036,6 +2040,10 @@ otherwise use current room."
                                                                "info" (rassq-delete-all
                                                                        nil (leman-alist "mimetype" mime-type
                                                                                         "size" size)))))
+                                   (content (if thread-root-id
+                                                (leman-room--add-thread-relation
+                                                 content thread-root-id room session)
+                                              content))
                                    (event-type "m.room.message"))
                         ;; E2EE: Megolm-encrypt the message content like any
                         ;; other message (the file key must not be visible
@@ -2453,13 +2461,17 @@ EVENT should be an `leman-event' or `leman-room-membership-events' struct."
      (compose-buffer #'leman-room-compose-send-direct)
      (t #'leman-room-compose-send))))
 
-(cl-defun leman-room-send-message (room session &key body formatted-body replying-to-event)
+(cl-defun leman-room-send-message (room session &key body formatted-body replying-to-event
+                                        (thread-root-id
+                                         (leman-room--current-thread-root-id room)))
   "Send message to ROOM on SESSION with BODY and FORMATTED-BODY.
 Interactively, with prefix, prompt for room and session,
 otherwise use current room.
 
 REPLYING-TO-EVENT may be an event the message is in reply to; the
-message will reference it appropriately.
+message will reference it appropriately.  THREAD-ROOT-ID may be
+the root event ID of a thread to send the message in; by default,
+that of the thread shown in the current buffer.
 
 If `leman-room-send-message-filter' is non-nil, the message's
 content alist is passed through it before sending.  This may be
@@ -2473,7 +2485,8 @@ the content (e.g. see `leman-room-send-org-filter')."
                                             nil 'inherit-input-method))))
        (list leman-room leman-session :body body))))
   (leman-send-message room session :body body :formatted-body formatted-body
-    :replying-to-event replying-to-event :filter leman-room-send-message-filter
+    :replying-to-event replying-to-event :thread-root-id thread-root-id
+    :filter leman-room-send-message-filter
     :then #'leman-room-send-event-callback)
   ;; NOTE: This assumes that the selected window is the buffer's window.  For now
   ;; this is almost surely the case, but in the future, we might let the function
@@ -2488,10 +2501,13 @@ the content (e.g. see `leman-room-send-org-filter')."
         ;; cases, it will be what's expected and most helpful.)
         (setf (window-point) (point-max))))))
 
-(cl-defun leman-room-send-emote (room session &key body)
+(cl-defun leman-room-send-emote (room session &key body
+                                      (thread-root-id
+                                       (leman-room--current-thread-root-id room)))
   "Send emote to ROOM on SESSION with BODY.
 Interactively, with prefix, prompt for room and session,
-otherwise use current room.
+otherwise use current room.  THREAD-ROOT-ID is as in
+`leman-room-send-message'.
 
 If `leman-room-send-message-filter' is non-nil, the message's
 content alist is passed through it before sending.  This may be
@@ -2508,6 +2524,7 @@ the content (e.g. see `leman-room-send-org-filter')."
   (pcase-let* (((cl-struct leman-room (local (map buffer))) room)
                (window (when buffer (get-buffer-window buffer))))
     (leman-send-message room session :body body :msgtype "m.emote"
+      :thread-root-id thread-root-id
       :filter leman-room-send-message-filter
       :then (apply-partially #'leman-room-send-event-callback :room room
                              :session session))
@@ -3293,12 +3310,14 @@ INHERIT-INPUT-METHOD are as those expected by `read-string',
 which see.  Runs hook `leman-room-read-string-setup-hook', which
 see."
   (let ((room leman-room)
-        (session leman-session))
+        (session leman-session)
+        (thread-root-id leman-thread-root-id))
     (minibuffer-with-setup-hook
         (lambda ()
           "Bind keys and variables locally (to be called in minibuffer)."
           (setq-local leman-room room)
           (setq-local leman-session session)
+          (setq-local leman-thread-root-id thread-root-id)
           (setq-local completion-at-point-functions
                       '(leman-room--complete-members-at-point leman-room--complete-rooms-at-point))
           (visual-line-mode 1)
@@ -5731,7 +5750,9 @@ in each window showing BUFFER, stays on its event; or moves to
 (defun leman-room--thread-footer ()
   "Return the footer of thread buffers, listing their main keys."
   (propertize (concat (propertize "RET" 'face 'help-key-binding)
-                      " Reply in thread  "
+                      " Send in thread  "
+                      (propertize "S-RET" 'face 'help-key-binding)
+                      " Reply to message  "
                       (propertize "o" 'face 'help-key-binding)
                       " Show in room  "
                       (propertize "s r" 'face 'help-key-binding)
@@ -5744,8 +5765,6 @@ in each window showing BUFFER, stays on its event; or moves to
 
 (defvar leman-thread-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "RET") #'leman-room-reply-in-thread)
-    (define-key map (kbd "S-<return>") #'leman-room-reply-in-thread)
     (define-key map (kbd "g") #'leman-room-refresh-thread)
     (define-key map (kbd "o") #'leman-room-thread-goto-root)
     ;; Room read markers don't apply to thread replies.
@@ -5841,35 +5860,40 @@ messages loaded so far."
                          (with-current-buffer buffer
                            (leman-room--goto-event-id event-id (+ retrieved 100)))))))))))
 
-(defun leman-room-reply-in-thread ()
-  "Reply in the thread shown in the current buffer."
-  (interactive)
-  (unless (derived-mode-p 'leman-thread-mode)
-    (user-error "Not in a Leman thread buffer"))
-  (when-let* ((root-id leman-thread-root-id)
-              (text (read-string "Reply in thread: ")))
-    (unless (string-empty-p text)
-      (let* ((room leman-room)
-             (session leman-session)
-             ;; Latest known event in the thread: used as the
-             ;; in-reply-to fallback target for unthreaded clients.
-             (latest-event (car (cl-sort (copy-sequence
-                                          (leman-room--thread-events room root-id))
-                                         #'> :key #'leman-event-origin-server-ts)))
-             (latest-id (or (and latest-event (leman-event-id latest-event))
-                            (when-let* ((summary (leman-room--thread-summary
-                                                 (gethash root-id (leman-session-events session)))))
-                              (map-nested-elt summary '(latest_event event_id)))
-                            root-id)))
-        (leman-send-message room session
-          :body text
-          :filter (lambda (content _room)
-                    (setf (alist-get "m.relates_to" content nil nil #'string=)
-                          (leman-alist "rel_type" "m.thread"
-                                       "event_id" root-id
-                                       "m.in_reply_to" (leman-alist "event_id" latest-id)
-                                       "is_falling_back" t))
-                    content))))))
+(defun leman-room--current-thread-root-id (room)
+  "Return the root ID of the thread shown in the current buffer, if in ROOM.
+That is, the thread new messages to ROOM sent from the current
+buffer belong to."
+  (and leman-thread-root-id (eq room leman-room) leman-thread-root-id))
+
+(defun leman-room--thread-latest-event-id (room session root-id)
+  "Return the ID of the latest known event in thread ROOT-ID of ROOM.
+On SESSION.  That is the latest reply, or the root without one."
+  (let ((latest-event (car (cl-sort (copy-sequence
+                                     (leman-room--thread-events room root-id))
+                                    #'> :key #'leman-event-origin-server-ts))))
+    (or (and latest-event (leman-event-id latest-event))
+        (when-let* ((summary (leman-room--thread-summary
+                              (gethash root-id (leman-session-events session)))))
+          (map-nested-elt summary '(latest_event event_id)))
+        root-id)))
+
+(defun leman-room--add-thread-relation (content root-id room session)
+  "Return message CONTENT made part of thread ROOT-ID in ROOM on SESSION.
+CONTENT is an unsent event's content alist, with string keys.  If
+it is a reply, it stays one, within the thread.  Otherwise, for
+clients without threads, it falls back to a reply to the thread's
+latest event."
+  (let ((relates-to (alist-get "m.relates_to" content nil nil #'string=)))
+    (setf (alist-get "m.relates_to" content nil nil #'string=)
+          (append (leman-alist "rel_type" "m.thread"
+                               "event_id" root-id)
+                  (or relates-to
+                      (leman-alist "m.in_reply_to"
+                                   (leman-alist "event_id" (leman-room--thread-latest-event-id
+                                                            room session root-id))
+                                   "is_falling_back" t))))
+    content))
 
 (defun leman-room--propertize-margins ()
   "Propertize margin text in current buffer."
@@ -6877,11 +6901,14 @@ don't ping."
 (defvar-local leman-room-compose-buffer nil
   "Non-nil in buffers that are composing a message to a room.")
 
-(cl-defun leman-room-compose-message (room session &key body)
+(cl-defun leman-room-compose-message (room session &key body
+                                           (thread-root-id
+                                            (leman-room--current-thread-root-id room)))
   "Compose a message to ROOM on SESSION.
 Interactively, with prefix, prompt for room and session,
 otherwise use current room.  With BODY, use it as the initial
-message contents."
+message contents.  THREAD-ROOT-ID is as in
+`leman-room-send-message'."
   (interactive
    (leman-with-room-and-session
      (list leman-room leman-session)))
@@ -6889,7 +6916,7 @@ message contents."
          (send-message-filter leman-room-send-message-filter))
     (leman-room-compose-highlight compose-buffer)
     (with-current-buffer compose-buffer
-      (leman-room-init-compose-buffer room session)
+      (leman-room-init-compose-buffer room session thread-root-id)
       (setf leman-room-send-message-filter send-message-filter)
       ;; TODO: Make mode configurable.
       (when body
@@ -6954,13 +6981,15 @@ To be called from a minibuffer opened from
          (send-message-filter leman-room-send-message-filter)
          (replying-to-event leman-room-replying-to-event)
          (editing-event leman-room-editing-event)
+         (thread-root-id leman-thread-root-id)
          (compose-fn (lambda ()
                        ;; HACK: Since exiting the minibuffer restores the previous window configuration,
                        ;; we have to do some magic to get the new compose buffer to appear.
                        ;; TODO: Use letrec with Emacs 27.
                        (remove-hook 'minibuffer-exit-hook compose-fn-symbol)
                        ;; FIXME: Probably need to unintern the symbol.
-                       (leman-room-compose-message leman-room leman-session :body body)
+                       (leman-room-compose-message leman-room leman-session :body body
+                                                   :thread-root-id thread-root-id)
 		       ;; FIXME: This doesn't propagate the send-message-filter to the minibuffer.
                        (setf leman-room-send-message-filter send-message-filter)
                        (setq-local leman-room-replying-to-event replying-to-event
@@ -7009,12 +7038,17 @@ To be called from a minibuffer opened from
         (send-message-filter leman-room-send-message-filter)
         (replying-to-event leman-room-replying-to-event)
         (editing-event leman-room-editing-event)
+        (thread-root-id leman-thread-root-id)
         (room leman-room)
         (session leman-session))
     (leman-room-compose-buffer-quit-restore-window)
-    (leman-view-room room session)
+    (if-let ((thread-buffer (and thread-root-id
+                                 (leman-room--thread-buffer thread-root-id room))))
+        (pop-to-buffer thread-buffer leman-view-room-display-buffer-action)
+      (leman-view-room room session))
     (add-to-history 'leman-room-message-history body)
-    (list body input-method send-message-filter replying-to-event editing-event room session)))
+    (list body input-method send-message-filter replying-to-event editing-event
+          thread-root-id room session)))
 
 (defun leman-room-compose-send ()
   "Prompt to send the current compose buffer's contents.
@@ -7022,7 +7056,7 @@ To be called from an `leman-room-compose' buffer.
 See also `leman-room-compose-send-direct'."
   (interactive)
   (cl-destructuring-bind (body input-method send-message-filter
-                               replying-to-event editing-event room session)
+                               replying-to-event editing-event thread-root-id room session)
       (leman-room-compose-send-prepare)
     (let* ((prompt (format "Send message (%s): " (leman-room-display-name room)))
            (current-input-method input-method) ; Bind around read-string call.
@@ -7044,7 +7078,8 @@ See also `leman-room-compose-send-direct'."
                                  :body body
                                  :replying-to-event (and replying-to-event
                                                          (leman--original-event-for
-                                                          replying-to-event session)))))))
+                                                          replying-to-event session))
+                                 :thread-root-id thread-root-id)))))
 
 (defun leman-room-compose-send-direct ()
   "Directly send the current compose buffer's contents.
@@ -7052,7 +7087,7 @@ To be called from an `leman-room-compose' buffer.
 See also `leman-room-compose-send'."
   (interactive)
   (cl-destructuring-bind (body _input-method send-message-filter
-                               replying-to-event editing-event room session)
+                               replying-to-event editing-event thread-root-id room session)
       (leman-room-compose-send-prepare)
     (let ((leman-room-send-message-filter send-message-filter))
       (if editing-event
@@ -7062,7 +7097,8 @@ See also `leman-room-compose-send'."
                                  :body body
                                  :replying-to-event (and replying-to-event
                                                          (leman--original-event-for
-                                                          replying-to-event session)))))))
+                                                          replying-to-event session))
+                                 :thread-root-id thread-root-id)))))
 
 (defun leman-room-compose-abort (&optional no-history)
   "Kill the compose buffer and window.
@@ -7089,13 +7125,15 @@ With prefix arg NO-HISTORY, do not add to `leman-room-message-history'."
   (interactive)
   (leman-room-compose-abort t))
 
-(defun leman-room-init-compose-buffer (room session)
+(defun leman-room-init-compose-buffer (room session &optional thread-root-id)
   "Set up the current buffer as a compose buffer.
-Sets ROOM and SESSION buffer-locally, binds `save-buffer' in
-a copy of the local keymap, and sets `header-line-format'."
+Sets ROOM, SESSION and THREAD-ROOT-ID (the root of the thread the
+message is sent in, if any) buffer-locally, binds `save-buffer'
+in a copy of the local keymap, and sets `header-line-format'."
   ;; Using a macro for this seems awkward but necessary.
   (setq-local leman-room room)
   (setq-local leman-session session)
+  (setq-local leman-thread-root-id thread-root-id)
   (setq-local leman-room-replying-to-event leman-room-replying-to-event)
   (setq-local leman-room-editing-event leman-room-editing-event)
   (setf leman-room-compose-buffer t)
@@ -7129,7 +7167,8 @@ a copy of the local keymap, and sets `header-line-format'."
   (local-set-key (kbd "C-M-r") #'leman-room-compose-history-isearch-backward-regexp)
   (setq header-line-format
         (concat (substitute-command-keys
-                 (format " Press \\[save-buffer] to send message to room (%s), or \\[leman-room-compose-abort] to cancel."
+                 (format " Press \\[save-buffer] to send message to %s (%s), or \\[leman-room-compose-abort] to cancel."
+                         (if thread-root-id "thread in room" "room")
                          (leman-room-display-name room)))
                 (cond (leman-room-replying-to-event
                        (format " (Replying to message from %s)"
@@ -8300,9 +8339,10 @@ the Org buffer's contents."
     (user-error "This command should be run in a compose buffer.  Use `leman-room-compose-message' first"))
   ;; Calling `org-mode' seems to wipe out local variables.
   (let ((room leman-room)
-        (session leman-session))
+        (session leman-session)
+        (thread-root-id leman-thread-root-id))
     (org-mode)
-    (leman-room-init-compose-buffer room session))
+    (leman-room-init-compose-buffer room session thread-root-id))
   (setq-local leman-room-send-message-filter #'leman-room-send-org-filter))
 
 (defun leman-room-send-org-filter (content room)

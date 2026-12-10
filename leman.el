@@ -893,7 +893,8 @@ notifications."
   "Update EVENT-STRUCT in place from the decrypted event DECRYPTED.
 The struct is shared by the session's events table and the room's
 event lists, so updating it in place propagates everywhere; ROOM's
-buffer is refreshed."
+buffers are refreshed."
+  (declare (function leman-room--invalidate-event-node "leman-room"))
   (pcase-let* ((new (leman--make-event decrypted)))
     (setf (leman-event-sender event-struct) (leman-event-sender new)
           (leman-event-content event-struct) (leman-event-content new)
@@ -910,17 +911,8 @@ buffer is refreshed."
                         (assq-delete-all 'shield (leman-event-local event-struct)))))
             (push (cons 'shield (alist-get 'shield decrypted)) local)
             local)))
-  (when-let ((buffer (map-elt (leman-room-local room) 'buffer))
-             ((buffer-live-p buffer)))
-    (with-current-buffer buffer
-      (when-let ((nodes (leman-room--ewoc-last-matching
-                         leman-ewoc
-                         (lambda (data)
-                           (and (leman-event-p data)
-                                (equal (leman-event-id data)
-                                       (leman-event-id event-struct)))))))
-        (with-silent-modifications
-          (ewoc-invalidate leman-ewoc nodes)))))
+  ;; In the room's buffer, and in its thread's, for a thread reply.
+  (leman-room--invalidate-event-node event-struct room)
   ;; The event was already run through `leman-event-hook' while it
   ;; was undecrypted (when it was ignored by, e.g., notifications).
   ;; Notify again for recent events, which decrypt late only because

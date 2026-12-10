@@ -5415,7 +5415,9 @@ relationship.  Returns the root's event ID."
 Returns non-nil if the replaced event was found in a thread.
 NOTE: The original event is replaced by a copy whose content is
 merged with the edit's \"m.new_content\", so the event keeps its
-original ID and relationships."
+original ID and relationships.  An edit already applied (e.g. by
+both `leman-room--thread-event' and the room's buffer) is not
+applied again."
   (pcase-let* (((cl-struct leman-event content) event)
                ((map ('m.relates_to (map ('event_id replaced-id)))) content)
                (table (leman-room--threads-table room))
@@ -5423,13 +5425,46 @@ original ID and relationships."
     (cl-loop for events being the hash-values of table
              for pos = (cl-position replaced-id events :key #'leman-event-id :test #'equal)
              when (and pos new-content)
-             do (let ((copy (copy-leman-event (nth pos events))))
-                  ;; NOTE: New keys are prepended so they take
-                  ;; precedence in `alist-get' lookups.
-                  (setf (leman-event-content copy)
-                        (append new-content (leman-event-content copy))
-                        (nth pos events) copy))
+             do (let ((replaced (nth pos events)))
+                  (unless (and (leman-event-id event)
+                               (equal (leman-event-id event)
+                                      (map-elt (leman-event-local replaced) 'edit-id)))
+                    (let ((copy (copy-leman-event replaced)))
+                      ;; NOTE: New keys are prepended so they take
+                      ;; precedence in `alist-get' lookups.
+                      (setf (leman-event-content copy)
+                            (append new-content (leman-event-content copy))
+                            (leman-event-local copy)
+                            (cons (cons 'edit-id (leman-event-id event))
+                                  (leman-event-local copy))
+                            (nth pos events) copy))))
              and return t)))
+
+(defun leman-room--edit-thread-event (event room)
+  "Apply edit EVENT to the thread reply it edits in ROOM, if any.
+Return (ROOT-ID . REPLY-ID), the IDs of the thread's root and of
+the edited reply, or nil if EVENT isn't an edit of a known thread
+reply."
+  (pcase-let (((map ('rel_type rel-type) ('event_id reply-id))
+               (map-elt (leman-event-content event) 'm.relates_to)))
+    (when-let (((equal "m.replace" rel-type))
+               ((leman-room--replace-thread-event event room))
+               (reply (leman-room--thread-event-for-id reply-id room)))
+      (cons (leman-room--thread-root-id reply) reply-id))))
+
+(defun leman-room--redact-thread-event (event room)
+  "Mark the thread reply that redaction EVENT redacts in ROOM, if any.
+Return (ROOT-ID . REPLY-ID), the IDs of the thread's root and of
+the redacted reply, or nil if EVENT doesn't redact a known thread
+reply."
+  (when-let* ((redacted-id (or (map-elt (leman-event-local event) 'redacts)
+                               ;; Room version 11 moved the key into
+                               ;; the content.
+                               (map-elt (leman-event-content event) 'redacts)))
+              (reply (leman-room--thread-event-for-id redacted-id room)))
+    (cl-pushnew event (alist-get 'redacted-by (leman-event-local reply))
+                :key #'leman-event-id :test #'equal)
+    (cons (leman-room--thread-root-id reply) redacted-id)))
 
 (defun leman-room--thread-buffer (root-id room)
   "Return the open thread buffer for thread rooted at ROOT-ID in ROOM, if any."
@@ -5468,8 +5503,9 @@ This updates its thread chip."
 
 (defun leman-room--thread-event (event room session)
   "Record thread-reply EVENT in ROOM on SESSION.
-Also record reactions to thread events, and their redactions.
-Refresh the open thread view showing it, if any, and when it is
+Also record reactions to thread events, edits and redactions of
+thread replies, and redactions of reactions.  Update the open
+thread view showing it, if any, and when it is
 displayed, mark the thread read.  To be called in
 `leman-event-hook', so that thread data is kept for every room,
 not only for ones with buffers."
@@ -5478,20 +5514,27 @@ not only for ones with buffers."
         (leman-room--add-thread-event event room)
         (cl-incf leman-threads--tick)
         (leman-room--refresh-thread-buffer root-id room session))
-    (when-let ((root-id (pcase (leman-event-type event)
-                          ("m.reaction"
-                           (leman-room--add-thread-reaction event room session))
-                          ("m.room.redaction"
-                           (leman-room--remove-thread-reaction event room session)))))
-      (leman-room--refresh-thread-buffer root-id room session))))
+    (pcase-let ((`(,root-id . ,target-id)
+                 (pcase (leman-event-type event)
+                   ("m.reaction"
+                    (leman-room--add-thread-reaction event room session))
+                   ("m.room.redaction"
+                    (or (leman-room--remove-thread-reaction event room session)
+                        (leman-room--redact-thread-event event room)))
+                   ("m.room.message"
+                    (leman-room--edit-thread-event event room)))))
+      (when root-id
+        (leman-room--refresh-thread-buffer root-id room session (list target-id))))))
 
-(defun leman-room--refresh-thread-buffer (root-id room session)
-  "Re-render the open view of thread ROOT-ID in ROOM on SESSION, if any.
-When it is displayed, mark the thread read."
+(defun leman-room--refresh-thread-buffer (root-id room session &optional changed-ids)
+  "Update the open view of thread ROOT-ID in ROOM on SESSION, if any.
+CHANGED-IDS are as in `leman-room--render-thread'.  When it is
+displayed, mark the thread read."
   (when-let ((buffer (leman-room--thread-buffer root-id room)))
     (leman-room--render-thread
      buffer (or (gethash root-id (leman-session-events session))
-                (make-leman-event :id root-id)))
+                (make-leman-event :id root-id))
+     changed-ids)
     (when (get-buffer-window buffer 'visible)
       (leman-threads-mark-read room session root-id))))
 
@@ -5507,8 +5550,9 @@ ROOT-ID its thread's root."
 
 (defun leman-room--add-thread-reaction (event room session)
   "Attach reaction EVENT to the thread event it annotates in ROOM.
-On SESSION.  Return the thread's root ID, or nil if EVENT isn't a
-reaction to a thread's event.  (Room buffers attach reactions to
+On SESSION.  Return (ROOT-ID . TARGET-ID), the IDs of the thread's
+root and of the annotated event, or nil if EVENT isn't a reaction
+to a thread's event.  (Room buffers attach reactions to
 their events, but thread replies are not in them, and they may
 not be open.)"
   (pcase-let (((map ('rel_type rel-type) ('event_id related-id))
@@ -5517,12 +5561,13 @@ not be open.)"
                (target (leman-room--thread-reaction-target related-id room session)))
       (cl-pushnew event (map-elt (leman-event-local (car target)) 'reactions)
                   :key #'leman-event-id :test #'equal)
-      (cdr target))))
+      (cons (cdr target) related-id))))
 
 (defun leman-room--remove-thread-reaction (event room session)
   "Detach the reaction that redaction EVENT redacts from its thread event.
-In ROOM on SESSION.  Return the thread's root ID, or nil if the
-redacted event isn't a known reaction to a thread's event."
+In ROOM on SESSION.  Return (ROOT-ID . TARGET-ID), the IDs of the
+thread's root and of the event the reaction annotated, or nil if
+the redacted event isn't a known reaction to a thread's event."
   (when-let ((redacted-id (or (map-elt (leman-event-local event) 'redacts)
                               ;; Room version 11 moved the key into the
                               ;; content.
@@ -5537,7 +5582,7 @@ redacted event isn't a known reaction to a thread's event."
                               do (setf (map-elt (leman-event-local target) 'reactions)
                                        (cl-remove redacted-id reactions
                                                   :key #'leman-event-id :test #'equal))
-                              and return root-id))))
+                              and return (cons root-id (leman-event-id target))))))
 
 (defun leman-room--thread-read (room _session root-id)
   "Update the chip of thread ROOT-ID in ROOM's buffer, after it was read.
@@ -5550,11 +5595,11 @@ To be called in `leman-threads-read-functions'."
 (add-hook 'leman-threads-read-functions #'leman-room--thread-read)
 
 (defun leman-room--rerender-thread-for-event (event room)
-  "Re-render any open thread buffer for ROOM that shows EVENT.
+  "Redisplay EVENT in any open thread buffer for ROOM that shows it.
 EVENT may be the thread's root or a reply in it.  This is
 necessary for events that are not in the room buffer's main
-timeline (i.e. thread replies), whose fetched images can
-otherwise never be shown."
+timeline (i.e. thread replies), whose fetched images or late
+decryption could otherwise never be shown."
   (let ((root-id (or (leman-room--thread-root-id event)
                      (leman-event-id event))))
     (when-let ((thread-buffer (leman-room--thread-buffer root-id room)))
@@ -5562,7 +5607,8 @@ otherwise never be shown."
         (leman-room--render-thread
          thread-buffer
          (or (gethash root-id (leman-session-events leman-session))
-             (make-leman-event :id root-id)))))))
+             (make-leman-event :id root-id))
+         (list (leman-event-id event)))))))
 
 (defun leman-room--thread-summary (event)
   "Return EVENT's server-side thread summary, if any.
@@ -5663,6 +5709,10 @@ event of the thread, and kept there until the thread is fetched."
           (setq-local leman-room-left-margin-width
                       (leman-room--sender-margin-width room)
                       left-margin-width leman-room-left-margin-width)))
+      (unless (equal root-id leman-thread-root-id)
+        ;; Another thread: shown anew.
+        (let ((inhibit-read-only t))
+          (ewoc-filter leman-ewoc #'ignore)))
       (setf leman-thread-root-id root-id
             leman-room room
             leman-session session
@@ -5691,14 +5741,14 @@ event of the thread, and kept there until the thread is fetched."
           (when (get-buffer-window buffer 'visible)
             (leman-threads-mark-read room session root-id)))))))
 
-(defun leman-room--rerender-thread (buffer root-id root-event)
+(defun leman-room--rerender-thread (buffer root-id root-event &optional changed-ids)
   "Render ROOT-EVENT in thread BUFFER if it still shows thread ROOT-ID.
 Thread buffers are per room, so another thread of the room may
-have been opened since a request was made.  Return non-nil if
-rendered."
+have been opened since a request was made.  CHANGED-IDS are as in
+`leman-room--render-thread'.  Return non-nil if rendered."
   (when (and (buffer-live-p buffer)
              (equal root-id (buffer-local-value 'leman-thread-root-id buffer)))
-    (leman-room--render-thread buffer root-event)
+    (leman-room--render-thread buffer root-event changed-ids)
     t))
 
 (defun leman-room--add-timeline-thread-events (room session root-id)
@@ -5771,38 +5821,65 @@ pagination token, for the following pages."
       ("m.thread" (leman-room--add-thread-event event room))
       ("m.replace" (leman-room--replace-thread-event event room)))))
 
-(defun leman-room--render-thread (buffer root-event)
-  "Render in BUFFER the thread rooted at ROOT-EVENT.
-The root and its replies are inserted as in room buffers.  Point,
-in each window showing BUFFER, stays on its event; or moves to
-`leman-thread--goto-event-id', if set."
+(defun leman-room--render-thread (buffer root-event &optional changed-ids)
+  "Show in BUFFER the thread rooted at ROOT-EVENT.
+The root and its replies are shown as in room buffers, updating
+what BUFFER shows: events not shown yet are inserted, ones not in
+the thread (e.g. of a thread shown before) deleted, and ones
+replaced (e.g. by an edit) or whose ID is in CHANGED-IDS (e.g.
+changed in place by a reaction) redisplayed; all of them, if
+CHANGED-IDS is t.  Point, in each
+window showing BUFFER, stays on its event; or moves to
+`leman-thread--goto-event-id', if set.  When the thread is first
+shown, it is at the end."
   (with-current-buffer buffer
     (let* ((inhibit-read-only t)
-           (events (leman-room--thread-events leman-room (leman-event-id root-event)))
+           (events (append
+                    ;; The root is a placeholder until it is fetched.
+                    (when (leman-event-type root-event)
+                      (list root-event))
+                    (leman-room--thread-events leman-room (leman-event-id root-event))))
+           (event-node (lambda (event-id)
+                         (leman-room--ewoc-last-matching leman-ewoc
+                           (lambda (data)
+                             (and (leman-event-p data)
+                                  (equal event-id (leman-event-id data)))))))
            (event-id-at (lambda (position)
                           (when-let ((node (ewoc-locate leman-ewoc position))
                                      ((leman-event-p (ewoc-data node))))
                             (leman-event-id (ewoc-data node)))))
+           (first-p (not (ewoc-nth leman-ewoc 0)))
            (window-events (cl-loop for window in (get-buffer-window-list buffer nil t)
                                    collect (cons window (funcall event-id-at
                                                                  (window-point window)))))
            (point-event (funcall event-id-at (point))))
-      (ewoc-filter leman-ewoc #'ignore)
       (let ((leman-room--defer-day-separators t))
-        ;; The root is a placeholder until it is fetched.
-        (when (leman-event-type root-event)
-          (leman-room--insert-event root-event))
+        (dolist (node (cl-loop for node = (ewoc-nth leman-ewoc 0) then (ewoc-next leman-ewoc node)
+                               while node
+                               when (and (leman-event-p (ewoc-data node))
+                                         (not (cl-find (leman-event-id (ewoc-data node)) events
+                                                       :key #'leman-event-id :test #'equal)))
+                               collect node))
+          (leman-room--delete-event-node node))
         (dolist (event events)
-          (leman-room--insert-event event)))
+          (if-let ((node (funcall event-node (leman-event-id event))))
+              (unless (and (eq event (ewoc-data node))
+                           (not (eq changed-ids t))
+                           (not (member (leman-event-id event) changed-ids)))
+                (ewoc-set-data node event)
+                (ewoc-invalidate leman-ewoc node))
+            (leman-room--insert-event event))))
       (leman-room--insert-day-separators leman-ewoc)
       (cl-flet ((position-of (event-id)
                   (or (and leman-thread--goto-event-id
                            (leman-room--event-position leman-thread--goto-event-id))
                       (and event-id (leman-room--event-position event-id))
-                      (point-max))))
-        (goto-char (position-of point-event))
+                      (and first-p (point-max)))))
+        (when-let ((position (position-of point-event)))
+          (goto-char position))
         (pcase-dolist (`(,window . ,event-id) window-events)
-          (set-window-point window (position-of event-id)))))))
+          (when-let ((position (position-of event-id)))
+            (set-window-point window position)))))))
 
 (defun leman-room--thread-footer ()
   "Return the footer of thread buffers, listing their main keys."
@@ -5866,7 +5943,8 @@ Like `leman-room-mode', but showing a thread's root and replies.
           (leman-room--rerender-thread
            buffer root-id
            (or (gethash root-id (leman-session-events session))
-               (make-leman-event :id root-id))))))))
+               (make-leman-event :id root-id))
+           t))))))
 
 (defun leman-room-thread-goto-root ()
   "Show the current thread's root in its room's buffer.
@@ -6273,7 +6351,8 @@ If FORMATTED-P, return the formatted body content, when available."
                 event)
                ((map ('body main-body) msgtype ('format content-format) ('formatted_body formatted-body)
                      ('m.relates_to (map ('rel_type rel-type)
-                                         ('m.in_reply_to (map ('event_id in-reply-to-id)))))
+                                         ('m.in_reply_to (map ('event_id in-reply-to-id)))
+                                         ('is_falling_back falling-back)))
                      ('m.new_content (map ('body new-body) ('formatted_body new-formatted-body)
                                           ('format new-content-format))))
                 content)
@@ -6371,8 +6450,10 @@ If FORMATTED-P, return the formatted body content, when available."
                ;; Thread replies (MSC3440) reference the thread root
                ;; or the latest event in it as a fallback, not as a
                ;; deliberate reply: render them flat, as other clients
-               ;; do in their thread views.
-               (not (equal rel-type "m.thread"))
+               ;; do in their thread views.  Replies within a thread
+               ;; aren't fallbacks.
+               (not (and (equal rel-type "m.thread")
+                         (eq falling-back t)))
                (not (equal body "[redacted]")))
       ;; Reply context: our own quote box, above the message.
       (setf body (concat (leman-room--format-reply-quote in-reply-to-id leman-room reply-anchor)
@@ -6421,7 +6502,10 @@ thread root), the thread view is re-rendered too."
                            (lambda (node-data)
                              (and (leman-event-p node-data)
                                   (equal (leman-event-id node-data) id))))))
-          (ewoc-invalidate leman-ewoc node))))
+          ;; Only redisplayed: not a change of the room's buffer
+          ;; (e.g. which would make it look unread).
+          (with-silent-modifications
+            (ewoc-invalidate leman-ewoc node)))))
     (leman-room--rerender-thread-for-event event room)))
 
 (cl-defun leman-room--fetch-html-image (url event room &optional token)

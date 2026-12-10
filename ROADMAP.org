@@ -43,8 +43,9 @@ inherited from upstream.)
 + Make fetched thread replies use the normal E2EE decryption and retry
   path.  Encrypted replies currently have no visible relation until
   decrypted, so a thread fetch must not bypass that path.
-+ Clean up redacted thread replies and live-update open views for edits
-  and redactions (new replies via sync already update them).
++ DONE Live-update open views for edits and redactions (see "Threads
+  on room buffers", step 3).  Redacted replies show as redacted; they
+  are still counted in thread chips.
 
 * Threads on room buffers
 
@@ -99,7 +100,7 @@ buffer showing a subset of the room's events.
 + Drop ~leman-room-reply-in-thread~'s minibuffer special case.
   (Closes "Org/HTML composition for thread replies" above.)
 
-** Step 3: Live updates like room buffers
+** Step 3: Live updates like room buffers (DONE)
 + Insert new replies and invalidate changed nodes instead of
   re-rendering; one helper returns all buffers showing a room's
   event (room buffer and thread buffers) for decryption, images,

@@ -758,12 +758,76 @@ missing."
       (should (cl-some #'leman-room-sender-header-p (ewoc-collect leman-ewoc #'always)))
       ;; The root's chip leads to this buffer: not shown.
       (should-not (string-search "1 reply" (buffer-string)))
-      ;; Point stays on its event when the thread is re-rendered.
+      ;; Updates only insert, delete or redisplay what changed (it was
+      ;; all redrawn), and point stays on its event.
       (goto-char (leman-room--event-position "$reply"))
-      (leman-room--add-thread-event later room)
-      (leman-room--render-thread (current-buffer) root)
-      (should (eq reply (leman-room--event-at (point))))
-      (should (string-search "later reply" (buffer-string))))))
+      (let ((node (ewoc-locate leman-ewoc (point)))
+            (invalidated nil))
+        (cl-letf* ((ewoc-invalidate (symbol-function 'ewoc-invalidate))
+                   ((symbol-function 'ewoc-invalidate)
+                    (lambda (ewoc &rest nodes)
+                      (setf invalidated (append invalidated (mapcar #'ewoc-data nodes)))
+                      (apply ewoc-invalidate ewoc nodes))))
+          (leman-room--add-thread-event later room)
+          (leman-room--render-thread (current-buffer) root)
+          (should (eq node (ewoc-locate leman-ewoc (point))))
+          (should (eq reply (leman-room--event-at (point))))
+          (should (string-search "later reply" (buffer-string)))
+          (should-not invalidated)
+          ;; Changed in place (e.g. a reaction): redisplayed.
+          (leman-room--render-thread (current-buffer) root '("$reply"))
+          (should (equal (list reply) invalidated))
+          ;; Edited (a new struct): shown in place.
+          (leman-room--replace-thread-event
+           (make-leman-event :content '((m.new_content . ((body . "edited reply")))
+                                        (m.relates_to . ((rel_type . "m.replace")
+                                                         (event_id . "$reply")))))
+           room)
+          (leman-room--render-thread (current-buffer) root)
+          (should (string-search "edited reply" (buffer-string)))
+          (should-not (string-search "the reply" (buffer-string)))
+          (should (equal "$reply" (leman-event-id (leman-room--event-at (point)))))))
+      ;; Another thread: the events of this one are deleted.
+      (leman-room--render-thread (current-buffer) (make-leman-event :id "$other"))
+      (should-not (cl-remove-if-not #'leman-event-p (ewoc-collect leman-ewoc #'always))))))
+
+(ert-deftest leman-e2ee--update-decrypted-event-in-thread ()
+  "A thread reply decrypted late is shown decrypted in its thread view.
+Only the room's buffer was refreshed, where thread replies aren't."
+  (let* ((sender (make-leman-user :id "@other:example.com"))
+         (room (make-leman-room :id "!room:example.com"))
+         (session (make-leman-session :user (make-leman-user :id "@me:example.com")
+                                      :events (make-hash-table :test #'equal)))
+         (root (make-leman-event :id "$root" :origin-server-ts 1000
+                                 :type "m.room.message" :sender sender
+                                 :content '((msgtype . "m.text") (body . "the root"))))
+         (reply (make-leman-event :id "$reply" :origin-server-ts 2000
+                                  :type "m.room.encrypted" :sender sender
+                                  :content '((algorithm . "m.megolm.v1.aes-sha2")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (buffer (get-buffer-create "*Leman Thread: decryption test*")))
+    (puthash "$root" root (leman-session-events session))
+    (leman-room--add-thread-event reply room)
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (leman-thread-mode)
+            (setf leman-thread-root-id "$root"
+                  leman-room room
+                  leman-session session)
+            (leman-room--render-thread buffer root)
+            (should (string-search "unable to decrypt" (buffer-string))))
+          (leman-e2ee--update-decrypted-event
+           reply `((event_id . "$reply") (type . "m.room.message") (origin_server_ts . 2000)
+                   (sender . "@other:example.com")
+                   (content . ((msgtype . "m.text") (body . "the secret reply")
+                               (m.relates_to . ((rel_type . "m.thread")
+                                                (event_id . "$root"))))))
+           session room)
+          (with-current-buffer buffer
+            (should (string-search "the secret reply" (buffer-string)))))
+      (kill-buffer buffer))))
 
 (ert-deftest leman-room--format-reactions-custom-emoji-pack-shortcode ()
   "Custom-emoji reactions without an image show the pack's shortcode."
@@ -890,8 +954,8 @@ thread views).  Fallback quotes in the bodies are still stripped."
          (leman-session (make-leman-session :user (make-leman-user :id "@me:x.org")))
          (thread-relates-to '((rel_type . "m.thread")
                               (event_id . "$root")
-                              (m.in_reply_to . ((event_id . "$root")
-                                                (is_falling_back . t)))))
+                              (m.in_reply_to . ((event_id . "$root")))
+                              (is_falling_back . t)))
          (plain (make-leman-event
                  :id "$t" :type "m.room.message"
                  :sender (make-leman-user :id "@vv:x.org")
@@ -922,6 +986,16 @@ thread views).  Fallback quotes in the bodies are still stripped."
                              (body . "> <@other:x.org> the original\na reply")
                              (m.relates_to . ((m.in_reply_to
                                                . ((event_id . "$target")))))))))
+      (should (string-prefix-p "┃" (leman-room--format-message-body reply leman-session))))
+    ;; So does a reply within a thread, which isn't a fallback.
+    (let ((reply (make-leman-event
+                  :id "$r2" :type "m.room.message"
+                  :sender (make-leman-user :id "@vv:x.org")
+                  :content '((msgtype . "m.text")
+                             (body . "> <@other:x.org> a reply\nanswer")
+                             (m.relates_to . ((rel_type . "m.thread")
+                                              (event_id . "$root")
+                                              (m.in_reply_to . ((event_id . "$target")))))))))
       (should (string-prefix-p "┃" (leman-room--format-message-body reply leman-session))))))
 
 (ert-deftest leman-room--format-message-body-code-block ()
@@ -1402,6 +1476,48 @@ are not in them, and they may not be open."
                    (car (leman-room--thread-events room "$root"))))
       (should (= 3 (length refreshed))))))
 
+(ert-deftest leman-room--thread-event-edits-and-redactions ()
+  "Edits and redactions of thread replies update the thread view.
+They were only applied by the room's buffer, when it was open, and
+the thread view wasn't updated."
+  (let* ((room (make-leman-room :id "!room:example.com"))
+         (session (make-leman-session :user (make-leman-user :id "@me:example.com")
+                                      :events (make-hash-table :test #'equal)))
+         (reply (make-leman-event :id "$reply" :type "m.room.message"
+                                  :content '((msgtype . "m.text") (body . "reply")
+                                             (m.relates_to . ((rel_type . "m.thread")
+                                                              (event_id . "$root"))))))
+         (edit (make-leman-event :id "$edit" :type "m.room.message"
+                                 :content '((msgtype . "m.text") (body . "* edited")
+                                            (m.new_content . ((msgtype . "m.text")
+                                                              (body . "edited")))
+                                            (m.relates_to . ((rel_type . "m.replace")
+                                                             (event_id . "$reply"))))))
+         (refreshed nil))
+    (leman-room--add-thread-event reply room)
+    (cl-letf (((symbol-function 'leman-room--refresh-thread-buffer)
+               (lambda (root-id _room _session &optional changed-ids)
+                 (push (cons root-id changed-ids) refreshed))))
+      (leman-room--thread-event edit room session)
+      (should (equal '(("$root" "$reply")) refreshed))
+      (should (equal "edited" (alist-get 'body (leman-event-content
+                                                (leman-room--thread-event-for-id "$reply" room)))))
+      ;; Applied once, even if processed again (e.g. by the room's buffer).
+      (let ((edited (leman-room--thread-event-for-id "$reply" room)))
+        (leman-room--replace-thread-event edit room)
+        (should (eq edited (leman-room--thread-event-for-id "$reply" room))))
+      ;; Not an edit of a thread reply: ignored.
+      (leman-room--thread-event (make-leman-event :type "m.room.message"
+                                                  :content '((body . "hi")))
+                                room session)
+      (should (= 1 (length refreshed)))
+      (leman-room--thread-event (make-leman-event :id "$x" :type "m.room.redaction"
+                                                  :content '((redacts . "$reply")))
+                                room session)
+      (should (equal '("$root" "$reply") (car refreshed)))
+      (should (map-elt (leman-event-local (leman-room--thread-event-for-id "$reply" room))
+                       'redacted-by)))))
+
 (ert-deftest leman-thread-mode-browse-url-handler ()
   "matrix.to links in a thread buffer are opened in Leman."
   (with-temp-buffer
@@ -1746,7 +1862,7 @@ Thread buffers are per room."
             (leman-thread-mode)
             (setf leman-thread-root-id "$second"))
           (cl-letf (((symbol-function 'leman-room--render-thread)
-                     (lambda (_buffer event) (push (leman-event-id event) rendered))))
+                     (lambda (_buffer event &rest _) (push (leman-event-id event) rendered))))
             (should-not (leman-room--rerender-thread
                          buffer "$first" (make-leman-event :id "$first")))
             (should (leman-room--rerender-thread

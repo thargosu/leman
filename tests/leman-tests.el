@@ -2349,6 +2349,55 @@ metadata), showing it twice, once edited."
     ;; body extracted) without signaling an error.
     (should (text-property-not-all 0 (length chip) 'display nil chip))))
 
+(ert-deftest leman-room--format-thread-chip-snippet ()
+  "The chip's snippet of the latest reply is on one line, without its quote.
+Replies within a thread quote the replied-to message, with line
+breaks, which broke the room buffer's layout."
+  (let* ((room (make-leman-room :id "!room:example.com"))
+         (root (make-leman-event :id "$root"))
+         (reply (make-leman-event
+                 :id "$reply" :type "m.room.message" :origin-server-ts 2000
+                 :content '((msgtype . "m.text")
+                            (body . "> <vv> thread message\n> here\n\nmy\nanswer")
+                            (m.relates_to . ((rel_type . "m.thread")
+                                             (event_id . "$root")
+                                             (m.in_reply_to . ((event_id . "$x"))))))))
+         (chip (progn (leman-room--add-thread-event reply room)
+                      (leman-room--format-thread-chip root room)))
+         (snippet (cl-loop for i below (length chip)
+                           for display = (get-text-property i 'display chip)
+                           when (stringp display) return display)))
+    (should (equal "my answer" (substring-no-properties snippet)))))
+
+(ert-deftest leman-room--strip-reply-fallback ()
+  "A reply's whole fallback quote is stripped, and nothing else."
+  (should (equal "answer" (leman-room--strip-reply-fallback "> <vv> one\n> two\n\nanswer")))
+  (should (equal "answer" (leman-room--strip-reply-fallback "> <vv> one\nanswer")))
+  ;; Not a fallback (no sender): the user's own quote.
+  (should (equal "> quoted\n\nanswer" (leman-room--strip-reply-fallback "> quoted\n\nanswer"))))
+
+(ert-deftest leman-room--linkify-urls-message-links ()
+  "Links to messages show as \"Message in ROOM\", as other clients send them.
+Leman sends plain-text bodies, so they showed as long matrix.to URLs."
+  (with-temp-buffer
+    ;; Buffer-local, as in room buffers.
+    (setq-local leman-session (make-leman-session
+                               :rooms (list (make-leman-room :id "!room:example.com"
+                                                             :display-name "the room"))))
+    (let* ((url "https://matrix.to/#/%21room%3Aexample.com/$event")
+           (linkified (leman-room--linkify-urls (format "see %s now" url))))
+      (should (equal "see Message in the room now" (substring-no-properties linkified)))
+      (should (equal url (get-text-property 4 'leman-url linkified)))
+      ;; Unknown room: its ID.
+      (should (equal "Message in !other:example.com"
+                     (substring-no-properties
+                      (leman-room--linkify-urls "https://matrix.to/#/!other:example.com/$e"))))
+      ;; Other links are unchanged.
+      (dolist (url '("https://example.com/page" "https://matrix.to/#/!room:example.com"
+                     "https://matrix.to/#/@user:example.com"))
+        (should (equal url (substring-no-properties (leman-room--linkify-urls url))))
+        (should (equal url (get-text-property 0 'leman-url (leman-room--linkify-urls url))))))))
+
 (ert-deftest leman-room--format-thread-chip-svg ()
   "Test that SVG thread chips remain strings which can be buttonized."
   (let* ((room (make-leman-room :id "!room:example.com"))

@@ -2698,9 +2698,8 @@ See `leman-room--quote-text'."
          (body (string-trim (or (map-nested-elt content '(m.new_content body))
                                 (alist-get 'body content)
                                 "")))
-         (body (if (and (map-nested-elt content '(m.relates_to m.in_reply_to))
-                        (string-match (rx bos (1+ "> " (0+ nonl) "\n") "\n") body))
-                   (substring body (match-end 0))
+         (body (if (map-nested-elt content '(m.relates_to m.in_reply_to))
+                   (leman-room--strip-reply-fallback body)
                  body)))
     (if (eq leman-room-send-message-filter #'leman-room-send-org-filter)
         (format "#+begin_quote\n%s\n#+end_quote\n\n" body)
@@ -5646,7 +5645,12 @@ the room buffer."
                                    (leman--make-event raw))))
                (snippet (when latest-event
                           (truncate-string-to-width
-                           (or (map-elt (leman-event-content latest-event) 'body) "")
+                           ;; On one line, without a reply's quote.
+                           (string-trim
+                            (replace-regexp-in-string
+                             "[ \t\n]+" " "
+                             (leman-room--strip-reply-fallback
+                              (or (map-elt (leman-event-content latest-event) 'body) ""))))
                            40 nil nil "…")))
                (unread (leman-threads-unread-thread room leman-session root-id))
                (label (concat (if (= count 1) "1 reply" (format "%d replies" count))
@@ -6254,10 +6258,8 @@ The quote is a button that jumps to the original message."
                              (map-elt content 'body)
                              ""))
                ;; Nested replies quote their parent: drop that
-               ;; fallback line.
-               (raw-body (if (string-match "\\`> <[^>]*>[^\n]*\n" raw-body)
-                             (substring raw-body (match-end 0))
-                           raw-body))
+               ;; fallback.
+               (raw-body (leman-room--strip-reply-fallback raw-body))
                (first-line (if (string-match "\n" raw-body)
                                (substring raw-body 0 (match-beginning 0))
                              raw-body))
@@ -6305,6 +6307,18 @@ The quote is a button that jumps to the original message."
             (recenter 3))
         (message "Original message not in the buffer (load earlier messages)")))))
 
+(defun leman-room--strip-reply-fallback (body)
+  "Return the plain-text BODY of a reply without its fallback quote.
+That is the quote of the replied-to message that such bodies begin
+with: a \"> <sender> text\" line, its continuation \"> \" lines,
+and the blank line after them."
+  (if (string-match (rx bos "> <" (0+ nonl) "\n"
+                        (0+ "> " (0+ nonl) "\n")
+                        (? "\n"))
+                    body)
+      (substring body (match-end 0))
+    body))
+
 (cl-defun leman-room--format-message-body (event session &key (formatted-p t))
   "Return formatted body of \"m.room.message\" EVENT on SESSION.
 If FORMATTED-P, return the formatted body content, when available."
@@ -6325,9 +6339,8 @@ If FORMATTED-P, return the formatted body content, when available."
                ;; Plain-text replies embed the Matrix fallback quote
                ;; ("> <sender> text"): drop it, our own reply-context
                ;; quote replaces it.
-               (body (if (and in-reply-to-id
-                              (string-match "\\`> <[^>]*>[^\n]*\n\\(?:\n\\)?" body))
-                         (substring body (match-end 0))
+               (body (if in-reply-to-id
+                         (leman-room--strip-reply-fallback body)
                        body))
                (body (if (or (not formatted-p) (not formatted-body))
                          ;; Copy the string so as not to add face properties to the one in the struct.
@@ -6978,21 +6991,50 @@ don't ping."
           (eq room-mention t)))))
 
 (defun leman-room--linkify-urls (string)
-  "Return STRING with URLs in it made clickable."
+  "Return STRING with URLs in it made clickable.
+Links to a message are shown as \"Message in ROOM\" (see
+`leman-room--message-link-label'), as other clients send them."
   ;; Is there an existing Emacs function to do this?  I couldn't find one.
   ;; Yes, maybe: `goto-address-mode'.  TODO: Try goto-address-mode.
-  (with-temp-buffer
-    (insert string)
-    (goto-char (point-min))
-    (cl-loop while (re-search-forward (rx bow "http" (optional "s") "://" (1+ (not space)))
-                                      nil 'noerror)
-             do (make-text-button (match-beginning 0) (match-end 0)
-                                  'mouse-face 'highlight
-                                  'face 'link
-                                  'help-echo (match-string 0)
-                                  'action #'browse-url-at-mouse
-                                  'follow-link t))
-    (buffer-string)))
+  (let ((session leman-session))
+    (with-temp-buffer
+      (insert string)
+      (goto-char (point-min))
+      (cl-loop while (re-search-forward (rx bow "http" (optional "s") "://" (1+ (not space)))
+                                        nil 'noerror)
+               for url = (match-string 0)
+               for beg = (match-beginning 0)
+               ;; NOTE: This clobbers the match data.
+               for label = (leman-room--message-link-label url session)
+               do (when label
+                    (delete-region beg (point))
+                    (insert label))
+               do (make-text-button beg (point)
+                                    'mouse-face 'highlight
+                                    'face 'link
+                                    'help-echo url
+                                    'leman-url url
+                                    'action (lambda (button)
+                                              (browse-url (button-get button 'leman-url)))
+                                    'follow-link t))
+      (buffer-string))))
+
+(defun leman-room--message-link-label (url session)
+  "Return the label of URL if it links to a message, or nil.
+That is \"Message in ROOM\", ROOM being the name of the room, if
+known in SESSION, or its ID or alias."
+  (when (and (string-match leman-room-matrix.to-url-regexp url)
+             (match-string 2 url)
+             ;; The whole URL.
+             (= (match-end 0) (length url)))
+    (let* ((target (url-unhex-string (match-string 1 url)))
+           (room (and session
+                      (pcase (aref target 0)
+                        (?! (leman-room--find-room-in-session target nil session))
+                        (?# (leman-room--find-room-in-session nil target session))))))
+      (when (memq (aref target 0) '(?! ?#))
+        (format "Message in %s" (or (and room (leman-room-display-name room))
+                                    target))))))
 
 ;; NOTE: This function is not useful when displaynames are shown in the margin, because
 ;; margins are not mouse-interactive in Emacs, therefore the help-echo function is called

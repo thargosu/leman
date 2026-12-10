@@ -23,6 +23,7 @@ inherited from upstream.)
 | E2EE, phase 4 (key backup)    | done   | Megolm backup v1 + SSSS; gossiping; old-version restore |
 | E2EE, closure                 | now    | Reactions encrypted; next: decrypt fetched encrypted thread events |
 | UI rework                     | next   | Phases 3 and 5 done; see plan below                |
+| GIFs (GIPHY)                  | todo   | Search, pick and send GIFs; see below              |
 
 * Threads, phase 2 (polish)
 
@@ -325,6 +326,25 @@ interaction demonstrably needs their nesting or motion.
 Threads foldable inline at the root message (the thread view buffer
 remains for the focused case); date headers and coalesced
 membership-event runs collapsible.
+
+* GIFs (GIPHY)
+
+Choose GIFs from GIPHY and send them to a room, as other clients do.
+
++ Search: GIPHY's search and trending endpoints, with the user's own
+  API key (a defcustom, or auth-source).  Opt-in: searches go to a
+  third party.  GIPHY's terms require a "Powered by GIPHY"
+  attribution where results are shown.
++ Picker: complete the results with their previews shown as images,
+  as ~leman-room-emoji-search~ does for custom emoji (small
+  renditions, fetched as they are shown; animated if
+  ~leman-room-animate-message-images~).
++ Send: download the chosen rendition and send it as an "m.image"
+  (image/gif, with its size and dimensions), through
+  ~leman-room-send-file~: encrypted in encrypted rooms, in the thread
+  of thread buffers.  Bridged rooms get a regular image (e.g. a file
+  upload on kChat).
++ Command: e.g. ~s g~, and in the room transient.
 
 * Carry-overs
 

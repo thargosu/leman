@@ -16,7 +16,7 @@ inherited from upstream.)
 | Unread threads                | done   | Inbox section; read positions in account data; bridge-published unreads |
 | Inbox                         | done   | Unread rooms and threads; rooms opened side by side |
 | Threads, phase 2              | next   | See below                                          |
-| Threads on room buffers       | now    | Stop duplicating the room view; see below          |
+| Threads on room buffers       | done   | Thread views reuse the room's; see below           |
 | E2EE, phase 1 (decrypt)       | done   | Agent + sync integration; verified against a real homeserver |
 | E2EE, phase 2 (encrypt-send)  | done   | Messages and emotes, fail-closed; Element/FluffyChat interop |
 | E2EE, phase 3 (verify)        | done   | Emoji SAS, cross-signing import, shields; QR is a follow-up |
@@ -106,10 +106,18 @@ buffer showing a subset of the room's events.
   event (room buffer and thread buffers) for decryption, images,
   edits and redactions.  (Closes the live-update item above.)
 
-** Step 4: One event pipeline (to evaluate)
-+ Feed thread buffers through ~leman-room--process-events~ with a
-  per-buffer filter, so edits, reactions and redactions use the
-  room handlers, and the threads table only indexes replies by root.
+** Step 4: One thread data pipeline (DONE)
++ Evaluated: feeding thread buffers through ~leman-room--process-events~
+  isn't worth it.  The room's handlers find events in the room's
+  timeline, which doesn't hold fetched thread replies, and the thread
+  data is needed without buffers anyway (chips, unread threads, the
+  inbox, reaction targets).
++ Done instead: the thread data is only recorded by
+  ~leman-room--thread-event~, for every event: from sync (as part of
+  ~leman-event-hook~), from earlier messages and late decryption, which
+  didn't run it.  Room buffers no longer record thread replies, edits
+  or reactions, and opening a thread no longer scans the room's
+  timeline for them.
 
 * E2EE
 

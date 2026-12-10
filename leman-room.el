@@ -3224,6 +3224,10 @@ before the earliest-seen message)."
       (setf chunk (leman-room--process-retro-chunk chunk session)
             ;; The slot is latest-first, like the response's chunk.
             (leman-room-timeline room) (append (leman-room-timeline room) (reverse chunk)))
+      ;; Of `leman-event-hook', only record thread events: the others
+      ;; are for new events (e.g. notifications).
+      (dolist (event chunk)
+        (leman-room--thread-event event room session))
       (when buffer
         ;; Insert events into the room's buffer.
         (leman-room--insert-retro-events room buffer chunk set-prev-batch end)))
@@ -3710,12 +3714,10 @@ function to `leman-room-event-fns', which see."
                                                    (map-nested-elt (leman-event-content data)
                                                                    '(m.relates_to event_id)))))))))
                (ewoc-invalidate leman-ewoc nodes))))
-         ;; No known related event in the timeline: maybe it's a thread
-         ;; reply (thread replies are not shown in the timeline).
-         (if-let ((thread-event (leman-room--thread-event-for-id related-id leman-room)))
-             (cl-pushnew event (map-elt (leman-event-local thread-event) 'reactions)
-                         :key #'leman-event-id :test #'equal)
-           (leman-debug "No known related event for" event))))))
+         ;; No known related event in the timeline.  (Reactions to
+         ;; thread replies, which are not shown in the timeline, are
+         ;; recorded by `leman-room--thread-event'.)
+         (leman-debug "No known related event for" event)))))
 
 (leman-room-defevent "m.room.power_levels"
   (leman-room--insert-event event))
@@ -3903,15 +3905,16 @@ function to `leman-room-event-fns', which see."
   (pcase-let* (((cl-struct leman-event content unsigned) event)
                ((map ('m.relates_to (map ('rel_type rel-type) ('event_id replaces-event-id)))) content)
                ((map ('m.relations (map ('m.replace (map ('event_id replaced-by-id)))))) unsigned))
-    (cond ((and (equal "m.replace" rel-type) (leman-room--replace-thread-event event leman-room))
-           ;; Event edits a thread reply: applied to the thread data; the reply is not shown in the main timeline.
+    ;; NOTE: Thread replies, and their edits, are recorded in the
+    ;; thread data, and shown in open thread views, by
+    ;; `leman-room--thread-event', for rooms without buffers too.
+    (cond ((and (equal "m.replace" rel-type)
+                (leman-room--thread-event-for-id replaces-event-id leman-room))
+           ;; Event edits a thread reply, which is not shown in the main timeline.
            nil)
           ((equal "m.thread" rel-type)
-           ;; Thread reply: aggregate into the thread's data; replies are not shown in the main timeline.
-           ;; NOTE: Open thread views are refreshed by
-           ;; `leman-room--thread-event', for rooms without buffers too.
-           (leman-room--invalidate-thread-root
-            (leman-room--add-thread-event event leman-room)))
+           ;; Thread reply: not shown in the main timeline, but in its root's chip.
+           (leman-room--invalidate-thread-root (leman-room--thread-root-id event)))
           ((and leman-room-replace-edited-messages
                 replaces-event-id (equal "m.replace" rel-type))
            ;; Event replaces existing event: find and replace it in buffer if possible, otherwise insert it.
@@ -5541,11 +5544,11 @@ displayed, mark the thread read."
 (defun leman-room--thread-reaction-target (event-id room session)
   "Return (TARGET . ROOT-ID) for thread event EVENT-ID in ROOM, or nil.
 TARGET is the thread reply or root with EVENT-ID, on SESSION, and
-ROOT-ID its thread's root."
+ROOT-ID its thread's root.  Any known event other than a thread
+reply is a root, as it may become one."
   (if-let ((reply (leman-room--thread-event-for-id event-id room)))
       (cons reply (leman-room--thread-root-id reply))
-    (when-let (((gethash event-id (leman-room--threads-table room)))
-               (root (gethash event-id (leman-session-events session))))
+    (when-let ((root (gethash event-id (leman-session-events session))))
       (cons root event-id))))
 
 (defun leman-room--add-thread-reaction (event room session)
@@ -5568,21 +5571,21 @@ not be open.)"
 In ROOM on SESSION.  Return (ROOT-ID . TARGET-ID), the IDs of the
 thread's root and of the event the reaction annotated, or nil if
 the redacted event isn't a known reaction to a thread's event."
-  (when-let ((redacted-id (or (map-elt (leman-event-local event) 'redacts)
-                              ;; Room version 11 moved the key into the
-                              ;; content.
-                              (map-elt (leman-event-content event) 'redacts))))
-    (cl-loop for root-id being the hash-keys of (leman-room--threads-table room)
-             using (hash-values replies)
-             for root = (gethash root-id (leman-session-events session))
-             thereis (cl-loop for target in (if root (cons root replies) replies)
-                              for reactions = (map-elt (leman-event-local target) 'reactions)
-                              when (cl-find redacted-id reactions
-                                            :key #'leman-event-id :test #'equal)
-                              do (setf (map-elt (leman-event-local target) 'reactions)
-                                       (cl-remove redacted-id reactions
-                                                  :key #'leman-event-id :test #'equal))
-                              and return (cons root-id (leman-event-id target))))))
+  (pcase-let* ((redacted-id (or (map-elt (leman-event-local event) 'redacts)
+                                ;; Room version 11 moved the key into the
+                                ;; content.
+                                (map-elt (leman-event-content event) 'redacts)))
+               (reaction (and redacted-id
+                              (gethash redacted-id (leman-session-events session))))
+               ((map ('rel_type rel-type) ('event_id related-id))
+                (and reaction (map-elt (leman-event-content reaction) 'm.relates_to))))
+    (when-let (((equal "m.annotation" rel-type))
+               (target (leman-room--thread-reaction-target related-id room session))
+               (reactions (map-elt (leman-event-local (car target)) 'reactions))
+               ((cl-find redacted-id reactions :key #'leman-event-id :test #'equal)))
+      (setf (map-elt (leman-event-local (car target)) 'reactions)
+            (cl-remove redacted-id reactions :key #'leman-event-id :test #'equal))
+      (cons (cdr target) related-id))))
 
 (defun leman-room--thread-read (room _session root-id)
   "Update the chip of thread ROOT-ID in ROOM's buffer, after it was read.
@@ -5697,10 +5700,6 @@ event of the thread, and kept there until the thread is fetched."
                   (format "*Leman Thread: %s*"
                           (or (leman-room-display-name room)
                               (leman-room-id room))))))
-    ;; Replies seen in the room's timeline are only added to its
-    ;; thread data when its buffer processes them, which it may not
-    ;; have (e.g. a thread opened from the inbox).
-    (leman-room--add-timeline-thread-events room session root-id)
     (with-current-buffer buffer
       (unless (derived-mode-p 'leman-thread-mode)
         (leman-thread-mode)
@@ -5750,42 +5749,6 @@ have been opened since a request was made.  CHANGED-IDS are as in
              (equal root-id (buffer-local-value 'leman-thread-root-id buffer)))
     (leman-room--render-thread buffer root-event changed-ids)
     t))
-
-(defun leman-room--add-timeline-thread-events (room session root-id)
-  "Add ROOM's timeline replies to thread ROOT-ID to its thread data.
-On SESSION.  Edits of the added replies are applied too, and
-reactions to the thread's events attached."
-  (let* ((timeline (reverse (leman-room-timeline room)))
-         (known (leman-room--thread-events room root-id))
-         (added (cl-loop for event in timeline
-                         when (and (equal root-id (leman-room--thread-root-id event))
-                                   (not (cl-find (leman-event-id event) known
-                                                 :key #'leman-event-id :test #'equal)))
-                         do (leman-room--add-thread-event event room)
-                         and collect (leman-event-id event))))
-    (when added
-      (cl-loop for event in timeline
-               when (and (equal "m.replace" (map-nested-elt (leman-event-content event)
-                                                            '(m.relates_to rel_type)))
-                         (member (map-nested-elt (leman-event-content event)
-                                                 '(m.relates_to event_id))
-                                 added))
-               do (leman-room--replace-thread-event event room))
-      (cl-incf leman-threads--tick))
-    ;; Reactions to the root are attached by its room's buffer, which
-    ;; may not be open.
-    (let ((redacted (cl-loop for event in timeline
-                             when (equal "m.room.redaction" (leman-event-type event))
-                             collect (or (map-elt (leman-event-local event) 'redacts)
-                                         (map-elt (leman-event-content event) 'redacts)))))
-      (cl-loop for event in timeline
-               when (and (equal "m.reaction" (leman-event-type event))
-                         (not (member (leman-event-id event) redacted))
-                         (let ((related-id (map-nested-elt (leman-event-content event)
-                                                           '(m.relates_to event_id))))
-                           (or (equal root-id related-id)
-                               (member related-id added))))
-               do (leman-room--add-thread-reaction event room session)))))
 
 (defun leman-room--fetch-thread (room session root-id then &optional from)
   "Fetch the replies of thread ROOT-ID in ROOM on SESSION, then call THEN.

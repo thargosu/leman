@@ -894,7 +894,8 @@ notifications."
 The struct is shared by the session's events table and the room's
 event lists, so updating it in place propagates everywhere; ROOM's
 buffers are refreshed."
-  (declare (function leman-room--invalidate-event-node "leman-room"))
+  (declare (function leman-room--invalidate-event-node "leman-room")
+           (function leman-room--thread-event "leman-room"))
   (pcase-let* ((new (leman--make-event decrypted)))
     (setf (leman-event-sender event-struct) (leman-event-sender new)
           (leman-event-content event-struct) (leman-event-content new)
@@ -911,6 +912,8 @@ buffers are refreshed."
                         (assq-delete-all 'shield (leman-event-local event-struct)))))
             (push (cons 'shield (alist-get 'shield decrypted)) local)
             local)))
+  ;; Its relations may have been encrypted too (e.g. to a thread).
+  (leman-room--thread-event event-struct room session)
   ;; In the room's buffer, and in its thread's, for a thread reply.
   (leman-room--invalidate-event-node event-struct room)
   ;; The event was already run through `leman-event-hook' while it

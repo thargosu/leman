@@ -1364,45 +1364,6 @@ displayed."
       (should (string-search "[error inserting image" (buffer-string))))
     (kill-buffer thread-buffer)))
 
-(ert-deftest leman-room--add-timeline-thread-events ()
-  "Timeline replies are added to the thread data, with their edits.
-A room's replies are otherwise only added when its buffer
-processes them, so a thread opened from the inbox showed only its
-root."
-  (let* ((room (make-leman-room :id "!room:example.com"))
-         (session (make-leman-session :events (make-hash-table :test #'equal)))
-         (reply (make-leman-event :id "$reply" :origin-server-ts 2000
-                                  :type "m.room.message"
-                                  :content '((msgtype . "m.text") (body . "old")
-                                             (m.relates_to . ((rel_type . "m.thread")
-                                                              (event_id . "$root"))))))
-         (edit (make-leman-event :id "$edit" :origin-server-ts 3000
-                                 :type "m.room.message"
-                                 :content '((msgtype . "m.text") (body . "* new")
-                                            (m.new_content . ((msgtype . "m.text")
-                                                              (body . "new")))
-                                            (m.relates_to . ((rel_type . "m.replace")
-                                                             (event_id . "$reply"))))))
-         (other (make-leman-event :id "$other" :origin-server-ts 2500
-                                  :type "m.room.message"
-                                  :content '((msgtype . "m.text") (body . "other")
-                                             (m.relates_to . ((rel_type . "m.thread")
-                                                              (event_id . "$other-root")))))))
-    ;; Latest first, as in `leman-room-timeline'.
-    (setf (leman-room-timeline room) (list edit other reply))
-    (leman-room--add-timeline-thread-events room session "$root")
-    (let ((events (leman-room--thread-events room "$root")))
-      (should (equal '("$reply") (mapcar #'leman-event-id events)))
-      (should (equal "new" (alist-get 'body (leman-event-content (car events))))))
-    (should-not (leman-room--thread-events room "$other-root"))
-    ;; Adding again neither duplicates replies nor reapplies edits.
-    (leman-room--add-timeline-thread-events room session "$root")
-    (let ((events (leman-room--thread-events room "$root")))
-      (should (= 1 (length events)))
-      ;; The edit's body prepended once to the original's.
-      (should (= 2 (cl-count 'body (leman-event-content (car events))
-                             :key #'car-safe))))))
-
 (defun leman-tests--reaction (id related-id key)
   "Return reaction event ID of KEY to RELATED-ID."
   (make-leman-event :id id :type "m.reaction" :origin-server-ts 3000
@@ -1415,32 +1376,67 @@ root."
   "Return the IDs of EVENT's reactions."
   (mapcar #'leman-event-id (map-elt (leman-event-local event) 'reactions)))
 
-(ert-deftest leman-room--add-timeline-thread-events-reactions ()
-  "Timeline reactions to a thread's root and replies are attached.
-Except redacted ones."
+(ert-deftest leman-room--thread-event-timeline ()
+  "A timeline's thread events are recorded, in order, as they arrive.
+That is, replies, their edits (once), and reactions to the root
+and replies, except redacted ones, including a reaction to the
+root from before it had replies.  They were also recorded by room
+buffers, and when opening a thread, which is not necessary."
   (let* ((room (make-leman-room :id "!room:example.com"))
          (session (make-leman-session :events (make-hash-table :test #'equal)))
          (root (make-leman-event :id "$root" :type "m.room.message"
                                  :content '((msgtype . "m.text") (body . "root"))))
          (reply (make-leman-event :id "$reply" :type "m.room.message"
-                                  :content '((msgtype . "m.text") (body . "reply")
+                                  :content '((msgtype . "m.text") (body . "old")
                                              (m.relates_to . ((rel_type . "m.thread")
                                                               (event_id . "$root"))))))
+         (edit (make-leman-event :id "$edit" :type "m.room.message"
+                                 :content '((msgtype . "m.text") (body . "* new")
+                                            (m.new_content . ((msgtype . "m.text")
+                                                              (body . "new")))
+                                            (m.relates_to . ((rel_type . "m.replace")
+                                                             (event_id . "$reply"))))))
          (redaction (make-leman-event :id "$redaction" :type "m.room.redaction"
                                       :local '((redacts . "$gone")))))
-    (puthash "$root" root (leman-session-events session))
-    (setf (leman-room-timeline room)
-          (list redaction
-                (leman-tests--reaction "$gone" "$reply" "👎")
-                (leman-tests--reaction "$on-reply" "$reply" "👍")
-                (leman-tests--reaction "$on-root" "$root" "🎉")
-                (leman-tests--reaction "$elsewhere" "$other" "👍")
-                reply root))
-    (leman-room--add-timeline-thread-events room session "$root")
-    (should (equal '("$on-reply")
-                   (leman-tests--reaction-ids
-                    (car (leman-room--thread-events room "$root")))))
+    ;; Oldest first, as `leman-event-hook' runs, which also puts them
+    ;; in the session's events table first.
+    (dolist (event (list root
+                         (leman-tests--reaction "$on-root" "$root" "🎉")
+                         reply edit edit
+                         (leman-tests--reaction "$on-reply" "$reply" "👍")
+                         (leman-tests--reaction "$gone" "$reply" "👎")
+                         (leman-tests--reaction "$elsewhere" "$other" "👍")
+                         redaction))
+      (puthash (leman-event-id event) event (leman-session-events session))
+      (leman-room--thread-event event room session))
+    (let ((replies (leman-room--thread-events room "$root")))
+      (should (equal '("$reply") (mapcar #'leman-event-id replies)))
+      (should (equal "new" (alist-get 'body (leman-event-content (car replies)))))
+      ;; The edit's body prepended once to the original's.
+      (should (= 2 (cl-count 'body (leman-event-content (car replies)) :key #'car-safe)))
+      (should (equal '("$on-reply") (leman-tests--reaction-ids (car replies)))))
     (should (equal '("$on-root") (leman-tests--reaction-ids root)))))
+
+(ert-deftest leman-room-retro-callback-records-thread-events ()
+  "Thread replies in earlier messages are recorded in their thread.
+Only room buffers recorded them, and opening the thread."
+  (let* ((room (make-leman-room :id "!room:example.com"))
+         (session (make-leman-session :user (make-leman-user :id "@me:example.com")
+                                      :events (make-hash-table :test #'equal)))
+         (data `((end . "token")
+                 (chunk . [((event_id . "$reply") (type . "m.room.message")
+                            (room_id . "!room:example.com")
+                            (sender . "@other:example.com") (origin_server_ts . 2000)
+                            (content . ((msgtype . "m.text") (body . "the reply")
+                                        (m.relates_to . ((rel_type . "m.thread")
+                                                         (event_id . "$root"))))))
+                           ((event_id . "$root") (type . "m.room.message")
+                            (room_id . "!room:example.com")
+                            (sender . "@other:example.com") (origin_server_ts . 1000)
+                            (content . ((msgtype . "m.text") (body . "the root"))))]))))
+    (leman-room-retro-callback room session data)
+    (should (equal '("$reply") (mapcar #'leman-event-id
+                                       (leman-room--thread-events room "$root"))))))
 
 (ert-deftest leman-room--thread-event-reactions ()
   "Reactions to thread events, and their redactions, update the thread view.
@@ -1460,10 +1456,12 @@ are not in them, and they may not be open."
     (leman-room--add-thread-event reply room)
     (cl-letf (((symbol-function 'leman-room--refresh-thread-buffer)
                (lambda (root-id &rest _) (push root-id refreshed))))
-      (leman-room--thread-event (leman-tests--reaction "$r1" "$reply" "👍") room session)
-      (leman-room--thread-event (leman-tests--reaction "$r2" "$root" "🎉") room session)
-      ;; Not about this room's threads: ignored.
-      (leman-room--thread-event (leman-tests--reaction "$r3" "$other" "👍") room session)
+      (dolist (reaction (list (leman-tests--reaction "$r1" "$reply" "👍")
+                              (leman-tests--reaction "$r2" "$root" "🎉")
+                              ;; Not about known events: ignored.
+                              (leman-tests--reaction "$r3" "$other" "👍")))
+        (puthash (leman-event-id reaction) reaction (leman-session-events session))
+        (leman-room--thread-event reaction room session))
       (should (equal '("$r1") (leman-tests--reaction-ids
                                (car (leman-room--thread-events room "$root")))))
       (should (equal '("$r2") (leman-tests--reaction-ids root)))
@@ -2298,6 +2296,9 @@ metadata), showing it twice, once edited."
          (leman-session session)
          (fetched nil))
     (puthash "$root" root (leman-session-events session))
+    ;; Recorded as they arrived (see `leman-event-hook').
+    (dolist (event (list reply later))
+      (leman-room--thread-event event room session))
     (unwind-protect
         (cl-letf (((symbol-function 'pop-to-buffer) #'ignore)
                   ((symbol-function 'leman-threads-mark-read) #'ignore)

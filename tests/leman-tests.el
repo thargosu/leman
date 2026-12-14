@@ -1946,6 +1946,39 @@ re-created); each re-render must not start another download."
       (leman-room--insert-sender-headers leman-ewoc)
       (should (equal (buffer-string) "HEADER\n$early\n$late\n")))))
 
+(ert-deftest leman-room--insert-event-before-other-sender ()
+  "A message inserted before another sender's gets that message a header.
+Thread buffers insert replies newest first, so replies are often
+inserted between messages already shown."
+  (let* ((room (make-leman-room :id "!room:example.com"))
+         (alice (make-leman-user :id "@alice:x.org"))
+         (bob (make-leman-user :id "@bob:x.org"))
+         (root (make-leman-event :id "$root" :type "m.room.message" :sender alice
+                                 :origin-server-ts 1000))
+         (bob-reply (make-leman-event :id "$bob" :type "m.room.message" :sender bob
+                                      :origin-server-ts 2000))
+         (alice-reply (make-leman-event :id "$alice" :type "m.room.message" :sender alice
+                                        :origin-server-ts 3000))
+         (leman-room room)
+         (leman-room-sender-in-headers t)
+         (leman-room--defer-day-separators t)
+         (printer (lambda (data)
+                    (cond ((leman-room-sender-header-p data)
+                           (insert "HEADER "
+                                   (leman-user-id (leman-event-sender
+                                                   (leman-room-sender-header-event data)))
+                                   "\n"))
+                          ((leman-event-p data) (insert (leman-event-id data) "\n"))
+                          (t "")))))
+    (with-temp-buffer
+      (setf leman-ewoc (ewoc-create printer nil nil 'nosep))
+      (dolist (event (list root alice-reply bob-reply))
+        (leman-room--insert-event event))
+      (should (equal (buffer-string)
+                     (concat "HEADER @alice:x.org\n$root\n"
+                             "HEADER @bob:x.org\n$bob\n"
+                             "HEADER @alice:x.org\n$alice\n"))))))
+
 (ert-deftest leman-room--day-separators ()
   "A divider separates events from different days, exactly once."
   (let* ((room (make-leman-room :id "!room:example.com"))

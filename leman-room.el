@@ -4301,11 +4301,13 @@ the first and last nodes in the buffer, respectively."
       (setf start-node (leman-room--ewoc-next-matching ewoc start-node #'message-event-p)))
     (when end-node
       ;; Set end node to first message event after it.  (This simplifies the loop by
-      ;; continuing until finding `end-node' or the last node, and ensures we fix headers
-      ;; after any inserted messages.)
+      ;; continuing until processing `end-node' or the last node, and ensures we fix
+      ;; headers after any inserted messages: e.g. a message inserted before another
+      ;; sender's, as thread buffers do, newest first.)
       (setf end-node (leman-room--ewoc-next-matching ewoc end-node #'message-event-p)))
-    (let ((event-node start-node) prev-node)
-      (while (and event-node (not (eq event-node end-node)))
+    (let ((event-node start-node) prev-node done)
+      (while (and event-node (not done))
+        (setf done (eq event-node end-node))
         (setf prev-node
               ;; Find previous message or user header.
               (leman-room--ewoc-next-matching ewoc event-node

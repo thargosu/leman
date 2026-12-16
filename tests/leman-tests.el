@@ -309,6 +309,51 @@ URL differ from the previous one."
     (should (string-search "invited to this room"
                            (substring-no-properties (leman-room--initial-footer invited-space))))))
 
+(ert-deftest leman-room--invite-details ()
+  "Test the invitation details shown in an invited room's footer."
+  (let* ((bob (make-leman-user :id "@bob:example.com"))
+         (room (make-leman-room
+                :id "!room:example.com" :status 'invite
+                :invite-state
+                (list (make-leman-event :type "m.room.member" :sender bob
+                                        :state-key "@me:example.com"
+                                        :content '((membership . "invite") (is_direct . t)))
+                      (make-leman-event :type "m.room.member" :sender bob
+                                        :state-key "@bob:example.com"
+                                        :content '((membership . "join") (displayname . "Bob")))
+                      (make-leman-event :type "m.room.name" :sender bob :state-key ""
+                                        :content '((name . "Ops")))
+                      (make-leman-event :type "m.room.topic" :sender bob :state-key ""
+                                        :content '((topic . "On-call")))))))
+    (let ((details (substring-no-properties (leman-room--invite-details room))))
+      (should (string-search "Invited by Bob (@bob:example.com)" details))
+      (should (string-search "Room: Ops" details))
+      (should (string-search "Topic: On-call" details))
+      (should (string-search "direct chat" details))
+      (should (string-search "Members: 1" details))
+      (should (string-search "Invited by Bob"
+                             (substring-no-properties (leman-room--initial-footer room)))))
+    ;; Without invite state, there is nothing to tell.
+    (should (string-empty-p (leman-room--invite-details
+                             (make-leman-room :id "!room:example.com" :status 'invite))))))
+
+(ert-deftest leman--format-room-candidate ()
+  "Test that room completion candidates are prefixed with their spaces."
+  (let* ((space (make-leman-room :id "!space:example.com" :type "m.space"
+                                 :display-name "Infra"))
+         (room (make-leman-room :id "!room:example.com" :display-name "general"
+                                :local (list (cons 'parents (list "!space:example.com")))))
+         (orphan (make-leman-room :id "!orphan:example.com" :display-name "general"))
+         (session (make-leman-session :rooms (list space room orphan))))
+    (should (equal (substring-no-properties (leman--format-room-candidate room session))
+                   "Infra / general (<!room:example.com>)"))
+    (should (equal (substring-no-properties (leman--format-room-candidate orphan session))
+                   "general (<!orphan:example.com>)"))
+    ;; Marginalia annotations still find the room from the candidate.
+    (let ((leman-sessions (list (cons "@me:example.com" session))))
+      (should (eq room (leman--room-from-candidate
+                        (leman--format-room-candidate room session)))))))
+
 (defun leman-tests--taxy-items (taxy)
   "Return all of TAXY's items, including those in its sub-taxys."
   (append (taxy-items taxy)

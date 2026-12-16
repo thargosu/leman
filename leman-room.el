@@ -3403,6 +3403,65 @@ see."
   "Return initial header string for ROOM's buffer."
   "")
 
+(defun leman-room--invite-details (room)
+  "Return a string describing the invitation to ROOM, or \"\".
+The details (inviter, room name, topic, etc.) come from ROOM's
+invite-state events, which are all we know before joining."
+  (cl-labels ((state-content (type &optional state-key)
+                (cl-loop for event in (leman-room-invite-state room)
+                         when (and (equal type (leman-event-type event))
+                                   (or (null state-key)
+                                       (equal state-key (leman-event-state-key event))))
+                         return (leman-event-content event)))
+              (non-empty (string)
+                (unless (or (null string) (string-empty-p string))
+                  string)))
+    (let* ((invite-event (cl-loop for event in (leman-room-invite-state room)
+                                  when (and (equal "m.room.member" (leman-event-type event))
+                                            (equal "invite" (alist-get 'membership
+                                                                       (leman-event-content event))))
+                                  return event))
+           (inviter-id (when invite-event
+                         (leman-user-id (leman-event-sender invite-event))))
+           (inviter-name (when inviter-id
+                           (non-empty (alist-get 'displayname
+                                                 (state-content "m.room.member" inviter-id)))))
+           (name (non-empty (alist-get 'name (state-content "m.room.name"))))
+           (alias (non-empty (alist-get 'alias (state-content "m.room.canonical_alias"))))
+           (topic (non-empty (alist-get 'topic (state-content "m.room.topic"))))
+           (reason (when invite-event
+                     (non-empty (alist-get 'reason (leman-event-content invite-event)))))
+           (members (cl-loop for event in (leman-room-invite-state room)
+                             count (and (equal "m.room.member" (leman-event-type event))
+                                        (equal "join" (alist-get 'membership
+                                                                 (leman-event-content event))))))
+           (kind (string-join
+                  (delq nil (list (when (and invite-event
+                                             (alist-get 'is_direct (leman-event-content invite-event)))
+                                    "direct chat")
+                                  (when (leman--space-p room) "space")
+                                  (when (leman-room--encrypted-p room) "encrypted")
+                                  (when-let ((rule (alist-get 'join_rule
+                                                              (state-content "m.room.join_rules"))))
+                                    (format "join rule: %s" rule))))
+                  ", "))
+           (lines (delq nil
+                        (list (when inviter-id
+                                (concat "Invited by "
+                                        (propertize (if inviter-name
+                                                        (format "%s (%s)" inviter-name inviter-id)
+                                                      inviter-id)
+                                                    'face 'bold)))
+                              (when reason (format "Reason: %s" reason))
+                              (when (or name alias)
+                                (format "Room: %s" (string-join (delq nil (list name alias)) " ")))
+                              (when topic (format "Topic: %s" topic))
+                              (unless (string-empty-p kind) (format "Type: %s" kind))
+                              (when (> members 0) (format "Members: %d" members))))))
+      (if lines
+          (concat (string-join lines "\n") "\n")
+        ""))))
+
 (defun leman-room--initial-footer (room)
   "Return initial footer string for ROOM's buffer."
   (pcase (leman-room-status room)
@@ -3419,7 +3478,11 @@ see."
                       (session leman-session))
                   (kill-buffer)
                   (message "Joining room... (buffer will be reopened after joining)")
-                  (leman-room-join (leman-room-id room) session))))))
+                  (leman-room-join (leman-room-id room) session))))
+             (let ((details (leman-room--invite-details room)))
+               (if (string-empty-p details)
+                   ""
+                 (concat "\n\n" details)))))
     (_ (if (leman--space-p room)
            (concat (propertize "This room is a space.  It is not for messaging, but only a grouping of other rooms.  "
                                'face 'font-lock-type-face)

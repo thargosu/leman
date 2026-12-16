@@ -1249,17 +1249,31 @@ suggested room."
                 (cl-loop for session in sessions
                          append (cl-loop for room in (leman-session-rooms session)
                                          when (funcall predicate room)
-                                         collect (cons (leman--format-room room 'topic)
+                                         collect (cons (leman--format-room-candidate room session)
                                                        (list room session)))))
                (names (mapcar #'car name-to-room-session))
                 (selected-name (completing-read
                                 prompt (leman--completion-table 'leman-room names) nil t
                                (when suggest
                                  (when-let ((suggestion (leman--room-at-point)))
-                                   (when (or (not predicate)
-                                             (funcall predicate suggestion))
-                                     (leman--format-room suggestion 'topic)))))))
+                                   ;; Rooms rejected by PREDICATE are not candidates.
+                                   (car (cl-find suggestion name-to-room-session
+                                                 :key #'cadr :test #'eq)))))))
     (alist-get selected-name name-to-room-session nil nil #'string=)))
+
+(defun leman--format-room-candidate (room session)
+  "Return ROOM on SESSION formatted for completion.
+Like `leman--format-room' with its topic, but prefixed with the
+names of ROOM's parent spaces, to tell apart similarly named rooms."
+  (let ((spaces (mapcar (lambda (space)
+                          (or (leman-room-display-name space)
+                              (setf (leman-room-display-name space)
+                                    (leman--room-display-name space))))
+                        (leman--room-spaces room session))))
+    (concat (when spaces
+              (propertize (format "%s / " (string-join spaces ", "))
+                          'face 'font-lock-type-face))
+            (leman--format-room room 'topic))))
 
 (defvar leman-encrypt-send-content-function nil
   "Function to encrypt an event's content before sending, or nil.

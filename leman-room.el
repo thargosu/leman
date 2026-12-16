@@ -2101,11 +2101,14 @@ otherwise use current room."
                                        "m.image"
                                      "m.file"))))
 
-(cl-defun leman-room-join (id-or-alias session &key then)
+(cl-defun leman-room-join (id-or-alias session &key then via)
   "Join room by ID-OR-ALIAS on SESSION.
 THEN may be a function to call after joining the room (and when
 `leman-room-join-view-buffer' is non-nil, after viewing the room
-buffer).  It receives two arguments, the room and the session."
+buffer).  It receives two arguments, the room and the session.
+VIA may be a list of server names through which to join, which
+the homeserver needs when it cannot tell them from the room ID
+(e.g. room IDs without a server part)."
   (interactive (list (read-string "Join room (ID or alias): ")
                      (or leman-session
                          (leman-complete-session))))
@@ -2126,8 +2129,12 @@ buffer).  It receives two arguments, the room and the session."
                (optional ":" (1+ (not (any ":")))))
            id-or-alias)
     (user-error "Invalid room ID or alias (use, e.g. \"#ROOM-ALIAS:SERVER\")"))
-  (let ((endpoint (format "join/%s" (url-hexify-string id-or-alias))))
-    (leman-api session endpoint :method 'post :data "{}"
+  (let ((endpoint (format "join/%s" (url-hexify-string id-or-alias)))
+        ;; "server_name" is the older name of "via"; servers only
+        ;; implementing one of them ignore the other.
+        (params (when via
+                  (list (cons "via" via) (cons "server_name" via)))))
+    (leman-api session endpoint :method 'post :data "{}" :params params
       :then (lambda (data)
               ;; NOTE: This generates a symbol and sets its function value to a lambda
               ;; which removes the symbol from the hook, removing itself from the hook.
@@ -2157,10 +2164,28 @@ buffer).  It receives two arguments, the room and the session."
               (pcase-let* (((cl-struct plz-error response) plz-error)
                            ((cl-struct plz-response status body) response)
                            ((map error) (json-read-from-string body)))
-                (pcase status
-                  ((or 403 429) (error "Unable to join room %s: %s" id-or-alias error))
-                  (_ (error "Unable to join room %s: %s %S" id-or-alias status plz-error))))))))
+                (if error
+                    (error "Unable to join room %s: %s (HTTP %s)" id-or-alias error status)
+                  (error "Unable to join room %s: %s %S" id-or-alias status plz-error)))))))
 (defalias 'leman-join-room #'leman-room-join)
+
+(defun leman-room--invite-servers (room)
+  "Return the server names to join invited ROOM through.
+They are those of the invite-state events' senders, the inviter's
+first, as these servers are in the room."
+  (cl-labels ((server-of (event)
+                (let ((id (leman-user-id (leman-event-sender event))))
+                  (when (string-match ":\\(.+\\)\\'" id)
+                    (match-string 1 id)))))
+    (let ((invite-events (cl-remove-if-not
+                          (lambda (event)
+                            (and (equal "m.room.member" (leman-event-type event))
+                                 (equal "invite" (alist-get 'membership
+                                                            (leman-event-content event)))))
+                          (leman-room-invite-state room))))
+      (delete-dups (delq nil (mapcar #'server-of
+                                     (append invite-events
+                                             (leman-room-invite-state room))))))))
 
 (defun leman-room-goto-prev ()
   "Go to the previous message in buffer."
@@ -3478,7 +3503,8 @@ invite-state events, which are all we know before joining."
                       (session leman-session))
                   (kill-buffer)
                   (message "Joining room... (buffer will be reopened after joining)")
-                  (leman-room-join (leman-room-id room) session))))
+                  (leman-room-join (leman-room-id room) session
+                                   :via (leman-room--invite-servers room)))))
              (let ((details (leman-room--invite-details room)))
                (if (string-empty-p details)
                    ""

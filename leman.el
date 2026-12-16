@@ -3034,6 +3034,7 @@ To be called after initial sync."
 ;; are autoloaded.
 (declare-function leman-list-rooms "leman-room-list")
 (declare-function leman-tabulated-room-list "leman-tabulated-room-list")
+(declare-function leman-clean-up-rooms "leman-tabulated-room-list")
 (declare-function leman-directory "leman-directory")
 (declare-function leman-room--escape-% "leman-room")
 
@@ -3053,7 +3054,8 @@ To be called after initial sync."
               ("v" "View room" leman-view-room)
               ("j" "Join room" leman-room-join)
               ("N" "Create room" leman-create-room)
-              ("V" "View space" leman-view-space)]]
+              ("V" "View space" leman-view-space)
+              ("X" "Clean up rooms" leman-clean-up-rooms)]]
   [:pad-keys t
              ["Room actions"
               ("i" "Invite user" leman-invite-user)

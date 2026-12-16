@@ -337,6 +337,61 @@ URL differ from the previous one."
     (should (string-empty-p (leman-room--invite-details
                              (make-leman-room :id "!room:example.com" :status 'invite))))))
 
+(ert-deftest leman-room--invite-servers ()
+  "Test the servers an invited room is joined through."
+  (let* ((bob (make-leman-user :id "@bob:remote.example"))
+         (carol (make-leman-user :id "@carol:other.example"))
+         (room (make-leman-room
+                :id "!room" :status 'invite
+                :invite-state
+                (list (make-leman-event :type "m.room.name" :sender carol :state-key ""
+                                        :content '((name . "Ops")))
+                      (make-leman-event :type "m.room.member" :sender bob
+                                        :state-key "@me:example.com"
+                                        :content '((membership . "invite")))
+                      (make-leman-event :type "m.room.member" :sender bob
+                                        :state-key "@bob:remote.example"
+                                        :content '((membership . "join")))))))
+    ;; The inviter's server comes first, without duplicates.
+    (should (equal (leman-room--invite-servers room)
+                   '("remote.example" "other.example")))
+    (should-not (leman-room--invite-servers (make-leman-room :id "!room" :status 'invite)))))
+
+(ert-deftest leman-clean-up--reason ()
+  "Test which rooms are offered for clean-up."
+  (let* ((me (make-leman-user :id "@me:example.com"))
+         (bob (make-leman-user :id "@bob:example.com"))
+         (session (make-leman-session :user me))
+         (members (make-hash-table :test #'equal)))
+    (should (equal (leman-clean-up--reason
+                    (make-leman-room
+                     :id "!a" :status 'invite
+                     :invite-state (list (make-leman-event
+                                          :type "m.room.member" :sender bob
+                                          :state-key "@me:example.com"
+                                          :content '((membership . "invite")))))
+                    session)
+                   "Invitation from @bob:example.com"))
+    (should (equal (leman-clean-up--reason (make-leman-room :id "!b" :status 'leave) session)
+                   "Left, not forgotten"))
+    ;; A joined room with only us in it.
+    (should (leman-clean-up--reason
+             (make-leman-room :id "!c" :status 'join
+                              :summary '((m.joined_member_count . 1)))
+             session))
+    ;; A joined room with others is kept, as is one whose count is unknown.
+    (should-not (leman-clean-up--reason
+                 (make-leman-room :id "!d" :status 'join
+                                  :summary '((m.joined_member_count . 2)))
+                 session))
+    (should-not (leman-clean-up--reason (make-leman-room :id "!e" :status 'join) session))
+    ;; A stale count of 1 where the known member is someone else.
+    (puthash "@bob:example.com" bob members)
+    (should-not (leman-clean-up--reason
+                 (make-leman-room :id "!f" :status 'join :members members
+                                  :summary '((m.joined_member_count . 1)))
+                 session))))
+
 (ert-deftest leman--format-room-candidate ()
   "Test that room completion candidates are prefixed with their spaces."
   (let* ((space (make-leman-room :id "!space:example.com" :type "m.space"

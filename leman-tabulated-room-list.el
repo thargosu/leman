@@ -472,6 +472,192 @@ no latest event (e.g. invited rooms) sort first."
            nil)
           (t t))))
 
+;;;; Clean-up
+
+;; A buffer listing rooms which are probably clutter (pending
+;; invitations, rooms left but not forgotten, rooms where nobody else
+;; is left), to leave and forget them in bulk, like files in Dired.
+
+(defun leman-clean-up--reason (room session)
+  "Return why ROOM on SESSION may be cleaned up, or nil."
+  (pcase (leman-room-status room)
+    ('invite
+     (if-let ((event (cl-loop for event in (leman-room-invite-state room)
+                              when (and (equal "m.room.member" (leman-event-type event))
+                                        (equal "invite" (alist-get 'membership
+                                                                   (leman-event-content event))))
+                              return event)))
+         (format "Invitation from %s" (leman-user-id (leman-event-sender event)))
+       "Invitation"))
+    ('leave "Left, not forgotten")
+    ('join
+     (let ((joined (or (alist-get 'm.joined_member_count (leman-room-summary room))
+                       (let ((count (hash-table-count (leman-room-members room))))
+                         (unless (zerop count) count))))
+           (our-id (leman-user-id (leman-session-user session))))
+       (when (and joined (<= joined 1)
+                  ;; The only member must be us; when a room's sole
+                  ;; member is someone else, the count is stale.
+                  (or (zerop (hash-table-count (leman-room-members room)))
+                      (gethash our-id (leman-room-members room))))
+         "Nobody else in the room")))))
+
+(defun leman-clean-up--entries ()
+  "Return `tabulated-list-entries' for rooms which may be cleaned up."
+  (cl-loop for (_id . session) in leman-sessions
+           append (cl-loop for room in (leman-session-rooms session)
+                           for reason = (leman-clean-up--reason room session)
+                           when reason
+                           collect (list (cons room session)
+                                         (vector (or (leman-room-display-name room)
+                                                     (setf (leman-room-display-name room)
+                                                           (leman--room-display-name room)))
+                                                 reason
+                                                 (leman-room-id room)
+                                                 (leman-user-id (leman-session-user session)))))))
+
+(defvar-keymap leman-clean-up-mode-map
+  :parent tabulated-list-mode-map
+  "d" #'leman-clean-up-mark
+  "u" #'leman-clean-up-unmark
+  "D" #'leman-clean-up-mark-all
+  "U" #'leman-clean-up-unmark-all
+  "x" #'leman-clean-up-execute)
+
+(define-derived-mode leman-clean-up-mode tabulated-list-mode
+  "Leman-Clean-Up"
+  "Major mode for cleaning up rooms.
+\\<leman-clean-up-mode-map>Mark rooms with \\[leman-clean-up-mark] (all with \\[leman-clean-up-mark-all]),
+unmark them with \\[leman-clean-up-unmark] (all with \\[leman-clean-up-unmark-all]), and leave and
+forget the marked rooms with \\[leman-clean-up-execute]."
+  :group 'leman
+  (setf tabulated-list-format (vector '("Room" 35 t) '("Reason" 40 t)
+                                      '("ID" 45 t) '("Session" 20 t))
+        tabulated-list-padding 2
+        tabulated-list-sort-key '("Reason" . nil))
+  (add-hook 'tabulated-list-revert-hook
+            (lambda () (setf tabulated-list-entries (leman-clean-up--entries)))
+            nil 'local)
+  (tabulated-list-init-header))
+
+;;;###autoload
+(defun leman-clean-up-rooms ()
+  "Show a buffer to leave and forget rooms which look like clutter.
+Those are pending invitations, rooms left but not forgotten, and
+rooms where nobody else is left.  They are all marked initially."
+  (interactive)
+  (with-current-buffer (get-buffer-create "*Leman Clean-up*")
+    (leman-clean-up-mode)
+    (setf tabulated-list-entries (leman-clean-up--entries))
+    (tabulated-list-print)
+    (leman-clean-up-mark-all)
+    (goto-char (point-min))
+    (pop-to-buffer-same-window (current-buffer))
+    (message (substitute-command-keys
+              "\\<leman-clean-up-mode-map>%d rooms marked; \\[leman-clean-up-unmark] to unmark one, \\[leman-clean-up-execute] to leave and forget them")
+             (length tabulated-list-entries))))
+
+(defun leman-clean-up-mark ()
+  "Mark the room at point and move to the next line."
+  (interactive)
+  (when (tabulated-list-get-id)
+    (tabulated-list-put-tag "D" t)))
+
+(defun leman-clean-up-unmark ()
+  "Unmark the room at point and move to the next line."
+  (interactive)
+  (when (tabulated-list-get-id)
+    (tabulated-list-put-tag " " t)))
+
+(defun leman-clean-up--set-all-tags (tag)
+  "Set TAG on every line."
+  (save-excursion
+    (goto-char (point-min))
+    (while (not (eobp))
+      (if (tabulated-list-get-id)
+          (tabulated-list-put-tag tag t)
+        (forward-line 1)))))
+
+(defun leman-clean-up-mark-all ()
+  "Mark all rooms."
+  (interactive)
+  (leman-clean-up--set-all-tags "D"))
+
+(defun leman-clean-up-unmark-all ()
+  "Unmark all rooms."
+  (interactive)
+  (leman-clean-up--set-all-tags " "))
+
+(defun leman-clean-up--marked ()
+  "Return the (ROOM . SESSION) pairs of the marked lines."
+  (save-excursion
+    (goto-char (point-min))
+    (cl-loop until (eobp)
+             when (and (tabulated-list-get-id)
+                       (eq ?D (char-after (line-beginning-position))))
+             collect (tabulated-list-get-id)
+             do (forward-line 1))))
+
+(defun leman-clean-up--leave-and-forget (room session then)
+  "Leave (unless already left) and forget ROOM on SESSION, then call THEN.
+THEN is called with an error message string, or nil on success."
+  (let* ((id (url-hexify-string (leman-room-id room)))
+         (fail (lambda (plz-error)
+                 (funcall then
+                          (or (ignore-errors
+                                (alist-get 'error (json-read-from-string
+                                                   (plz-response-body
+                                                    (plz-error-response plz-error)))))
+                              (format "%S" plz-error)))))
+         (forget (lambda (&rest _)
+                   (leman-api session (format "rooms/%s/forget" id)
+                     :method 'post :data "{}"
+                     :then (lambda (_data)
+                             (setf (leman-session-rooms session)
+                                   (delq room (leman-session-rooms session)))
+                             (when-let ((buffer (map-elt (leman-room-local room) 'buffer)))
+                               (when (buffer-live-p buffer)
+                                 (kill-buffer buffer)))
+                             (funcall then nil))
+                     :else fail))))
+    (if (eq 'leave (leman-room-status room))
+        (funcall forget)
+      (leman-api session (format "rooms/%s/leave" id)
+        :method 'post :data "{}" :then forget :else fail))))
+
+(defun leman-clean-up-execute ()
+  "Leave and forget the marked rooms.
+Rooms are processed one at a time, to stay within rate limits."
+  (interactive)
+  (let ((marked (leman-clean-up--marked))
+        (buffer (current-buffer))
+        (failures nil))
+    (unless marked
+      (user-error "No rooms marked"))
+    (when (yes-or-no-p (format "Leave and forget %d rooms?  (You will not be able to rejoin them unless invited again.) "
+                               (length marked)))
+      (cl-labels ((next (remaining)
+                    (if remaining
+                        (pcase-let ((`(,room . ,session) (car remaining)))
+                          (message "Leman: Cleaning up %s (%d left)..."
+                                   (leman-room-id room) (length remaining))
+                          (leman-clean-up--leave-and-forget
+                           room session
+                           (lambda (error)
+                             (when error
+                               (push (format "%s: %s" (leman-room-id room) error) failures))
+                             (next (cdr remaining)))))
+                      (when (buffer-live-p buffer)
+                        (with-current-buffer buffer
+                          (revert-buffer)))
+                      (if failures
+                          (display-warning 'leman
+                                           (format "Unable to clean up %d of %d rooms:\n%s"
+                                                   (length failures) (length marked)
+                                                   (string-join (nreverse failures) "\n")))
+                        (message "Leman: Cleaned up %d rooms" (length marked))))))
+        (next marked)))))
+
 ;;;; Footer
 
 (provide 'leman-tabulated-room-list)

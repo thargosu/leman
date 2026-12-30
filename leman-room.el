@@ -2711,10 +2711,16 @@ the composition format's syntax (see
 `leman-room-send-message-filter'), leaving out a reply's fallback
 quote of the message it replies to."
   (if (leman-room--thread-only-p room)
-      (format "https://matrix.to/#/%s/%s\n"
-              (url-hexify-string (leman-room-id room))
-              (leman-room--original-event-id event))
+      (concat (leman-room--message-link event room) "\n")
     (leman-room--quote-body event)))
+
+(defun leman-room--message-link (event room)
+  "Return a \"matrix.to\" link to message EVENT in ROOM.
+For an edit, the link is to the edited message (see
+`leman-room--original-event-id')."
+  (format "https://matrix.to/#/%s/%s"
+          (url-hexify-string (leman-room-id room))
+          (leman-room--original-event-id event)))
 
 (defun leman-room--quote-body (event)
   "Return the text of message EVENT quoted.

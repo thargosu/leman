@@ -1766,6 +1766,20 @@ composition format's syntax."
     (should (equal "https://matrix.to/#/%21room%3Aexample.com/$message\n"
                    (leman-room--quote-text edit (leman-tests--thread-only-room))))))
 
+(ert-deftest leman-room-copy-message-link-and-id ()
+  "A message's link and ID are copied, the edited message's for an edit."
+  (let ((leman-room (make-leman-room :id "!room:example.com"))
+        (message (make-leman-event :id "$message" :content '((body . "hi"))))
+        (edit (make-leman-event :id "$edit"
+                                :content '((body . "* new")
+                                           (m.relates_to . ((rel_type . "m.replace")
+                                                            (event_id . "$message"))))))
+        (kill-ring nil))
+    (leman-room-copy-message-link message)
+    (should (equal "https://matrix.to/#/%21room%3Aexample.com/$message" (current-kill 0)))
+    (leman-room-copy-event-id edit)
+    (should (equal "$message" (current-kill 0)))))
+
 (ert-deftest leman-room-send-reaction-in-thread-buffer ()
   "Reactions can be sent to a thread's events from its buffer."
   (let* ((room (make-leman-room :id "!room:example.com"))

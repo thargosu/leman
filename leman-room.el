@@ -221,6 +221,8 @@ keymap directly the issue may be visible.")
     (define-key map (kbd "s f") #'leman-room-send-file)
     (define-key map (kbd "s i") #'leman-room-send-image)
     (define-key map (kbd "v") #'leman-room-view-event)
+    (define-key map (kbd "w") #'leman-room-copy-message-link)
+    (define-key map (kbd "W") #'leman-room-copy-event-id)
     (define-key map (kbd "D") #'leman-room-download-file)
 
     ;; Users
@@ -2744,6 +2746,24 @@ begins with EVENT quoted (see `leman-room--quote-text')."
   (interactive (list (leman-room--event-at (point))))
   (leman-room-compose-message leman-room leman-session
                               :body (leman-room--quote-text event leman-room)))
+
+(defun leman-room-copy-message-link (event)
+  "Copy a \"matrix.to\" link to message EVENT to the kill ring.
+Interactively, the message at point.  For an edit, the link is
+to the edited message, as replies and threads refer to it."
+  (interactive (list (leman-room--event-at (point))))
+  (let ((link (leman-room--message-link event leman-room)))
+    (kill-new link)
+    (message "Copied %s" link)))
+
+(defun leman-room-copy-event-id (event)
+  "Copy the ID of message EVENT to the kill ring.
+Interactively, the message at point.  For an edit, that is the
+edited message's ID, as replies and threads refer to it."
+  (interactive (list (leman-room--event-at (point))))
+  (let ((id (leman-room--original-event-id event)))
+    (kill-new id)
+    (message "Copied %s" id)))
 
 (when (assoc "emoji" input-method-alist)
   (defun leman-room-use-emoji-input-method ()
@@ -8810,7 +8830,9 @@ For use in `completion-at-point-functions'."
               ("s e" "Send emote" leman-room-send-emote)
               ("s f" "Send file" leman-room-send-file)
               ("s i" "Send image" leman-room-send-image)
-              ("D" "Download event media" leman-room-download-file)]
+              ("D" "Download event media" leman-room-download-file)
+              ("w" "Copy message link" leman-room-copy-message-link)
+              ("W" "Copy message ID" leman-room-copy-event-id)]
              ["Users"
               ("u RET" "Send direct message" leman-send-direct-message)
               ("u i" "Invite user" leman-invite-user)
